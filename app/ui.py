@@ -1,0 +1,861 @@
+"""服务端主窗口：管理页面（考试控制、题库管理、实时状态）与设置页面（网络与限制）。"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtGui import QColor, QDesktopServices
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QAbstractSpinBox,
+    QComboBox,
+    QCheckBox,
+    QFileDialog,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QSpinBox,
+    QStackedWidget,
+    QStatusBar,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .client_builder import generate_client
+from .config import load_config, save_config
+from .netinfo import scan_lan_ips
+from .paths import data_dir, generated_dir, questions_dir
+from .questions import QuestionFileError, load_questions
+from .server_core import ExamService, EXAM_STOPPED
+from .ws_server import WebSocketBridge
+
+APP_TITLE = "信息技术测试 · 题目分发服务端"
+
+STYLE = """
+QMainWindow, QWidget#central, QStackedWidget { background: #f3f6fb; }
+QWidget#page { background: #f3f6fb; }
+QGroupBox {
+    background: #ffffff; border: 1px solid #dfe7f3; border-radius: 12px;
+    margin-top: 14px; padding: 16px 14px 12px; font-weight: 600; color: #1f2d49;
+}
+QGroupBox::title { subcontrol-origin: margin; left: 14px; padding: 0 6px; color: #1e40af; }
+QLabel { color: #35476a; font-size: 13px; }
+QLabel#titleLabel { font-size: 22px; font-weight: 800; color: #0f1e3d; }
+QLabel#subTitle { color: #64748b; font-size: 12px; }
+QLabel#serverBadge {
+    background: #e8f1ff; color: #1d4ed8; border: 1px solid #c7dcff;
+    border-radius: 9px; padding: 6px 12px; font-weight: 600;
+}
+QLabel#serverBadge[listening="false"] { background: #fff1f0; color: #b42318; border-color: #ffd0cc; }
+QLabel#dashboardBig { font-size: 26px; font-weight: 800; color: #0f1e3d; }
+QComboBox, QSpinBox {
+    background: #ffffff; border: 1px solid #cfd9ea; border-radius: 8px;
+    padding: 6px 10px; min-height: 22px; color: #1f2d49; font-size: 13px;
+}
+QComboBox::drop-down { border: none; width: 24px; }
+QComboBox QAbstractItemView { background: #ffffff; selection-background-color: #dbeafe; selection-color: #1e3a8a; }
+QPushButton {
+    background: #eef2f9; color: #24344f; border: 1px solid #d5dfee; border-radius: 8px;
+    padding: 7px 14px; font-weight: 600; font-size: 13px;
+}
+QPushButton:hover { background: #e3eaf6; }
+QPushButton:disabled { color: #a3adbd; background: #f2f5f9; }
+QPushButton#primaryBtn { background: #2563eb; color: #ffffff; border-color: #2563eb; padding: 9px 22px; font-size: 14px; }
+QPushButton#primaryBtn:hover { background: #1d4ed8; }
+QPushButton#primaryBtn[running="true"] { background: #b42318; border-color: #b42318; }
+QPushButton#accentBtn { background: #0891b2; color: #ffffff; border-color: #0891b2; padding: 9px 18px; font-size: 14px; }
+QPushButton#accentBtn:hover { background: #0e7490; }
+QTableWidget {
+    background: #ffffff; border: 1px solid #dfe7f3; border-radius: 10px;
+    gridline-color: #e8eef7; selection-background-color: #dbeafe; selection-color: #0f1e3d;
+    font-size: 13px; alternate-background-color: #fafcff;
+}
+QHeaderView::section {
+    background: #eef4fd; color: #1e3a8a; border: none; border-bottom: 1px solid #dbe5f4;
+    padding: 8px 6px; font-weight: 700; font-size: 12.5px;
+}
+QStatusBar { background: #e9eff8; color: #3d4f70; }
+QFrame#sideBar { background: #ffffff; border-right: 1px solid #dfe7f3; }
+QLabel#sideBrand { font-size: 18px; font-weight: 800; color: #0f1e3d; padding: 0 8px; }
+QLabel#sideHint { color: #7a8ba8; font-size: 11.5px; padding: 0 8px; }
+QPushButton#sideNav {
+    background: transparent; color: #46597a; border: 1px solid transparent;
+    text-align: left; padding: 11px 16px; font-size: 14px; font-weight: 700; border-radius: 10px;
+}
+QPushButton#sideNav:hover { background: #eef4ff; }
+QPushButton#sideNav[active="true"] { background: #2563eb; color: #ffffff; border-color: #2563eb; }
+QLabel#pageTitle { font-size: 20px; font-weight: 800; color: #0f1e3d; }
+QLabel#pageSub { color: #64748b; font-size: 12px; }
+"""
+
+
+def _short_name(path: str) -> str:
+    return Path(path).name
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, config_path: Path | None = None, auto_start: bool = True, initial_port: int | None = None) -> None:
+        super().__init__()
+        self.setWindowTitle(APP_TITLE)
+        self.resize(1100, 760)
+        self.setMinimumSize(960, 680)
+        self.setStyleSheet(STYLE)
+
+        self._config_path = config_path or (data_dir() / "config.json")
+        self.cfg: dict[str, Any] = load_config(self._config_path)
+        self.service = ExamService(on_sessions_changed=self.refresh_table)
+        self.bridge = WebSocketBridge(self)
+        self.bridge.clientConnected.connect(self._on_client_connected)
+        self.bridge.clientDisconnected.connect(self._on_client_disconnected)
+        self.bridge.messageReceived.connect(self._on_message)
+        self.bridge.protocolError.connect(lambda cid, msg: self._set_status(f"客户端 {cid}：{msg}"))
+
+        self._questions: list[dict[str, Any]] = []
+        self._listening = False
+        self._row_ids: list[str] = []
+
+        self._build_ui()
+        self._refresh_ips()
+        self._reload_file_choices()
+        self._apply_config_to_widgets()
+        # 周期检查单次考试最长测试时间：到期后由服务端主动推送 exam_timeout
+        self._timeout_timer = QTimer(self)
+        self._timeout_timer.setInterval(500)
+        self._timeout_timer.timeout.connect(self._check_timeouts)
+        self._timeout_timer.start()
+
+        if auto_start:
+            if initial_port is not None:
+                self.port_spin.setValue(int(initial_port))
+            self.start_server(initial_error_ok=True)
+        else:
+            self._set_listening(False)
+
+    # ------------------------------------------------------------------ UI 构建
+    def _make_nav_button(self, text: str) -> QPushButton:
+        btn = QPushButton(text, objectName="sideNav")
+        btn.setProperty("active", "false")
+        btn.setCursor(Qt.PointingHandCursor)
+        return btn
+
+    def _build_ui(self) -> None:
+        central = QWidget(objectName="central")
+        self.setCentralWidget(central)
+        outer = QHBoxLayout(central)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        # ===== 左侧导航 =====
+        side = QFrame(objectName="sideBar")
+        side.setFixedWidth(196)
+        side_layout = QVBoxLayout(side)
+        side_layout.setContentsMargins(14, 22, 14, 18)
+        side_layout.setSpacing(8)
+        side_layout.addWidget(QLabel("题目分发服务端", objectName="sideBrand"))
+        side_layout.addWidget(QLabel("局域网测试 · 服务端控制台", objectName="sideHint"))
+        side_layout.addSpacing(16)
+        self.nav_manage = self._make_nav_button("管理页面")
+        self.nav_manage.clicked.connect(lambda: self.show_page(0))
+        side_layout.addWidget(self.nav_manage)
+        self.nav_settings = self._make_nav_button("设置")
+        self.nav_settings.clicked.connect(lambda: self.show_page(1))
+        side_layout.addWidget(self.nav_settings)
+        side_layout.addStretch(1)
+        self.badge = QLabel("服务未启动", objectName="serverBadge")
+        self.badge.setProperty("listening", "false")
+        self.badge.setWordWrap(True)
+        side_layout.addWidget(self.badge)
+        outer.addWidget(side)
+
+        # ===== 右侧内容区 =====
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(22, 18, 22, 12)
+        content_layout.setSpacing(8)
+        self.pages = QStackedWidget()
+        content_layout.addWidget(self.pages, 1)
+        outer.addWidget(content, 1)
+        self.setStatusBar(QStatusBar())
+        self._set_status("就绪")
+
+        self.page_manage = self._build_manage_page()
+        self.page_settings = self._build_settings_page()
+        self.pages.addWidget(self.page_manage)
+        self.pages.addWidget(self.page_settings)
+        self.show_page(0)
+
+    def show_page(self, index: int) -> None:
+        """切换页面：0=管理页面，1=设置。"""
+        index = 0 if index not in (0, 1) else index
+        self.pages.setCurrentIndex(index)
+        for btn, active in ((self.nav_manage, index == 0), (self.nav_settings, index == 1)):
+            btn.setProperty("active", "true" if active else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    def _build_manage_page(self) -> QWidget:
+        page = QWidget(objectName="page")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+
+        head = QHBoxLayout()
+        titles = QVBoxLayout()
+        titles.setSpacing(2)
+        titles.addWidget(QLabel("管理页面", objectName="pageTitle"))
+        titles.addWidget(QLabel("开始或停止考试、选择题库，并实时查看每位考生的作答状态。", objectName="pageSub"))
+        head.addLayout(titles)
+        head.addStretch(1)
+        layout.addLayout(head)
+
+        body = QHBoxLayout()
+        body.setSpacing(16)
+        layout.addLayout(body, 1)
+
+        # ===== 左列：考试控制 + 题库管理 =====
+        left = QVBoxLayout()
+        left.setSpacing(4)
+        body.addLayout(left, 1)
+
+        exam_box = QGroupBox("考试控制")
+        exam = QVBoxLayout(exam_box)
+        exam.setSpacing(10)
+        row5 = QHBoxLayout()
+        row5.addWidget(QLabel("每题分数："))
+        self.points_spin = QSpinBox()
+        self.points_spin.setRange(1, 1000)
+        self.points_spin.setValue(1)
+        self.points_spin.setMinimumWidth(110)
+        self.points_spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        self.points_spin.setToolTip("每题答对可得的分值，可自定义输入")
+        self.points_spin.valueChanged.connect(self._on_points_changed)
+        row5.addWidget(self.points_spin)
+        row5.addWidget(QLabel("分"))
+        row5.addStretch(1)
+        exam.addLayout(row5)
+
+        row6 = QHBoxLayout()
+        self.btn_exam = QPushButton("开始考试", objectName="primaryBtn")
+        self.btn_exam.clicked.connect(self._toggle_exam)
+        row6.addWidget(self.btn_exam)
+        self.btn_gen = QPushButton("生成客户端 HTML", objectName="accentBtn")
+        self.btn_gen.clicked.connect(self._generate_client)
+        row6.addWidget(self.btn_gen)
+        row6.addStretch(1)
+        exam.addLayout(row6)
+        self.exam_hint = QLabel("考试未开始：客户端可连接并完成握手，但不会收到题目数据。")
+        self.exam_hint.setWordWrap(True)
+        exam.addWidget(self.exam_hint)
+        left.addWidget(exam_box)
+
+        bank_box = QGroupBox("题库管理")
+        bank = QVBoxLayout(bank_box)
+        bank.setSpacing(10)
+        row3 = QHBoxLayout()
+        row3.addWidget(QLabel("当前下发的题目文件："))
+        self.file_combo = QComboBox()
+        self.file_combo.setMinimumWidth(140)
+        self.file_combo.currentIndexChanged.connect(self._on_file_changed)
+        row3.addWidget(self.file_combo, 1)
+        bank.addLayout(row3)
+        row4 = QHBoxLayout()
+        self.btn_import = QPushButton("导入题目文件")
+        self.btn_import.clicked.connect(self._import_files)
+        self.btn_remove = QPushButton("移除选中")
+        self.btn_remove.clicked.connect(self._remove_file)
+        row4.addWidget(self.btn_import)
+        row4.addWidget(self.btn_remove)
+        row4.addStretch(1)
+        bank.addLayout(row4)
+        self.bank_info = QLabel("尚未导入题目文件")
+        self.bank_info.setWordWrap(True)
+        bank.addWidget(self.bank_info)
+        left.addWidget(bank_box)
+        left.addStretch(1)
+
+        # ===== 右列：实时状态 + 客户端列表 =====
+        right = QVBoxLayout()
+        right.setSpacing(4)
+        body.addLayout(right, 1)
+
+        dash_box = QGroupBox("实时状态")
+        dash = QVBoxLayout(dash_box)
+        dash.setSpacing(6)
+        top = QHBoxLayout()
+        self.dash_title = QLabel("当前测试人：—", objectName="dashboardBig")
+        top.addWidget(self.dash_title)
+        top.addStretch(1)
+        dash.addLayout(top)
+        self.dash_sub = QLabel("在线客户端 0 人 · 已提交 0 人", objectName="subTitle")
+        dash.addWidget(self.dash_sub)
+        right.addWidget(dash_box)
+
+        table_box = QGroupBox("客户端列表")
+        table_layout = QVBoxLayout(table_box)
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["姓名", "客户端 IP", "测试进度", "状态", "分数"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(True)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(2, QHeaderView.Stretch)
+        hh.setSectionResizeMode(3, QHeaderView.Stretch)
+        hh.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        self.table.verticalHeader().setDefaultSectionSize(34)
+        table_layout.addWidget(self.table)
+        right.addWidget(table_box, 1)
+        return page
+
+    def _build_settings_page(self) -> QWidget:
+        page = QWidget(objectName="page")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+
+        titles = QVBoxLayout()
+        titles.setSpacing(2)
+        titles.addWidget(QLabel("设置", objectName="pageTitle"))
+        titles.addWidget(QLabel("配置服务端监听地址，以及每轮考试的 IP 重测次数与最长作答时间。修改后立即保存并生效。", objectName="pageSub"))
+        layout.addLayout(titles)
+
+        # 服务端网络
+        net_box = QGroupBox("服务端网络")
+        net = QVBoxLayout(net_box)
+        net.setSpacing(10)
+        row1 = QHBoxLayout()
+        row1.addWidget(QLabel("本机内网 IP："))
+        self.ip_combo = QComboBox()
+        self.ip_combo.setMinimumWidth(170)
+        self.ip_combo.setToolTip("客户端将连接此地址；启动时自动扫描本机内网 IP")
+        row1.addWidget(self.ip_combo, 1)
+        btn_rescan = QPushButton("重新扫描")
+        btn_rescan.clicked.connect(self._refresh_ips)
+        row1.addWidget(btn_rescan)
+        net.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.addWidget(QLabel("监听端口："))
+        self.port_spin = QSpinBox()
+        self.port_spin.setRange(1, 65535)
+        self.port_spin.setValue(7891)
+        self.port_spin.setMinimumWidth(110)
+        self.port_spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        self.port_spin.setToolTip("默认 7891，自定义后点击“应用并重启监听”")
+        row2.addWidget(self.port_spin)
+        self.btn_apply_port = QPushButton("应用并重启监听")
+        self.btn_apply_port.clicked.connect(self._apply_port)
+        row2.addWidget(self.btn_apply_port)
+        row2.addStretch(1)
+        net.addLayout(row2)
+        self.ip_hint = QLabel("")
+        self.ip_hint.setWordWrap(True)
+        net.addWidget(self.ip_hint)
+        self.ip_combo.currentTextChanged.connect(self._on_ip_changed)
+        layout.addWidget(net_box)
+
+        # 考试限制
+        limit_box = QGroupBox("考试限制")
+        lim = QVBoxLayout(limit_box)
+        lim.setSpacing(10)
+
+        r_ip = QHBoxLayout()
+        r_ip.addWidget(QLabel("同一 IP 最多测试次数："))
+        self.max_attempts_spin = QSpinBox()
+        self.max_attempts_spin.setRange(0, 999)
+        self.max_attempts_spin.setValue(0)
+        self.max_attempts_spin.setMinimumWidth(110)
+        self.max_attempts_spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        self.max_attempts_spin.setSuffix(" 次")
+        self.max_attempts_spin.setToolTip("每轮考试同一 IP 最多可开始的测试次数；填 0 表示不限制")
+        self.max_attempts_spin.valueChanged.connect(self._on_limits_changed)
+        r_ip.addWidget(self.max_attempts_spin)
+        self.btn_attempts_reset = QPushButton("恢复不限制")
+        self.btn_attempts_reset.clicked.connect(lambda: self.max_attempts_spin.setValue(0))
+        r_ip.addWidget(self.btn_attempts_reset)
+        r_ip.addStretch(1)
+        lim.addLayout(r_ip)
+        self.attempts_hint = QLabel(
+            "按客户端 IP 统计：设为 N 次时，首次测试计 1 次，剩余的 N-1 次为可重测次数；"
+            "同一 IP 的不同浏览器/标签页共用这份额度。每次老师重新点击“开始考试”后重新计数。"
+            "“不限制”表示允许该 IP 反复测试。"
+        )
+        self.attempts_hint.setWordWrap(True)
+        lim.addWidget(self.attempts_hint)
+
+        r_time = QHBoxLayout()
+        r_time.addWidget(QLabel("单次考试最长测试时间："))
+        self.max_minutes_spin = QSpinBox()
+        self.max_minutes_spin.setRange(0, 1440)
+        self.max_minutes_spin.setValue(0)
+        self.max_minutes_spin.setMinimumWidth(110)
+        self.max_minutes_spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        self.max_minutes_spin.setSuffix(" 分钟")
+        self.max_minutes_spin.setToolTip("从考生点击“开始答题”起算；填 0 表示不限制")
+        self.max_minutes_spin.valueChanged.connect(self._on_limits_changed)
+        r_time.addWidget(self.max_minutes_spin)
+        self.btn_minutes_reset = QPushButton("恢复不限制")
+        self.btn_minutes_reset.clicked.connect(lambda: self.max_minutes_spin.setValue(0))
+        r_time.addWidget(self.btn_minutes_reset)
+        r_time.addStretch(1)
+        lim.addLayout(r_time)
+        self.time_hint = QLabel(
+            "从考生在客户端点击“开始答题”的时刻起算，到最长测试时间后服务端会主动结束该考生的作答并提示“考试时间已到”，"
+            "不再接受后续题目请求或提交。老师重新点击“开始考试”后重新计时。填 0 表示不限时长。"
+        )
+        self.time_hint.setWordWrap(True)
+        lim.addWidget(self.time_hint)
+
+        self.limits_hint = QLabel("当前设置：不限同一 IP 测试次数，不限单次考试时长。")
+        self.limits_hint.setWordWrap(True)
+        lim.addWidget(self.limits_hint)
+        layout.addWidget(limit_box)
+
+        # 出题顺序
+        order_box = QGroupBox("出题顺序")
+        order = QVBoxLayout(order_box)
+        order.setSpacing(10)
+        self.shuffle_check = QCheckBox("打乱出题顺序（每位考生的题目顺序不同，避免抄袭）")
+        self.shuffle_check.setToolTip("开启后每位考生拿到同一批题目的不同顺序；客户端仍按 1、2、3… 显示题号")
+        self.shuffle_check.toggled.connect(self._on_shuffle_toggled)
+        order.addWidget(self.shuffle_check)
+        self.shuffle_hint = QLabel(
+            "开启后，每位考生（同一 IP 的每次重测也算新的一次）都会得到不同的题目顺序；"
+            "题号仍从第 1 题递增显示，不会暴露题目的原始 id。关闭则所有人都按题库原顺序作答。"
+        )
+        self.shuffle_hint.setWordWrap(True)
+        order.addWidget(self.shuffle_hint)
+        layout.addWidget(order_box)
+        layout.addStretch(1)
+        return page
+
+    # ------------------------------------------------------------------ 配置与监听
+    def _set_status(self, text: str) -> None:
+        self.statusBar().showMessage(text, 6000)
+
+    def _set_listening(self, ok: bool) -> None:
+        self._listening = ok
+        self.badge.setText(f"服务运行中 · {self.current_ip()}:{self.bridge.port()}" if ok else "服务未启动")
+        self.badge.setProperty("listening", "true" if ok else "false")
+        self.badge.style().unpolish(self.badge)
+        self.badge.style().polish(self.badge)
+
+    def current_ip(self) -> str:
+        return self.ip_combo.currentText().strip()
+
+    def _refresh_ips(self) -> None:
+        """扫描本机内网 IP，保留原选择；若保存的 IP 已不存在则改用首选地址。"""
+        ips = scan_lan_ips()
+        prev = self.ip_combo.currentText().strip() if self.ip_combo.count() else ""
+        saved = self.cfg.get("lan_ip", "")
+        self.ip_combo.blockSignals(True)
+        self.ip_combo.clear()
+        self.ip_combo.addItems(ips)
+        target = prev if prev in ips else (saved if saved in ips else ips[0])
+        self.ip_combo.setCurrentText(target)
+        self.ip_combo.blockSignals(False)
+        self.cfg["lan_ip"] = target
+        self._save_cfg()
+        self.ip_hint.setText(
+            f"已扫描到 {len(ips)} 个内网地址：{'、'.join(ips)}。客户端将连接 ws://{target}:{self.port_spin.value()}。"
+        )
+        if self._listening:
+            self._set_listening(True)
+
+    def _on_ip_changed(self, text: str) -> None:
+        self.cfg["lan_ip"] = text.strip()
+        self._save_cfg()
+        self._update_ip_hint()
+        if self._listening:
+            self._set_listening(True)
+
+    def _update_ip_hint(self) -> None:
+        ip = self.current_ip()
+        port = self.bridge.port() if self._listening else self.port_spin.value()
+        self.ip_hint.setText(f"客户端将连接 ws://{ip}:{port}（重新生成 HTML 即可同步新地址与端口）。")
+
+    def _save_cfg(self) -> None:
+        save_config(self._config_path, self.cfg)
+
+    def _apply_config_to_widgets(self) -> None:
+        self.port_spin.blockSignals(True)
+        self.port_spin.setValue(int(self.cfg.get("port", 7891)))
+        self.port_spin.blockSignals(False)
+        self.points_spin.blockSignals(True)
+        self.points_spin.setValue(int(self.cfg.get("points_per_question", 1)))
+        self.points_spin.blockSignals(False)
+        self.max_attempts_spin.blockSignals(True)
+        self.max_attempts_spin.setValue(int(self.cfg.get("max_attempts_per_ip", 0)))
+        self.max_attempts_spin.blockSignals(False)
+        self.max_minutes_spin.blockSignals(True)
+        self.max_minutes_spin.setValue(int(self.cfg.get("max_exam_minutes", 0)))
+        self.max_minutes_spin.blockSignals(False)
+        self.shuffle_check.blockSignals(True)
+        self.shuffle_check.setChecked(bool(self.cfg.get("shuffle_questions", False)))
+        self.shuffle_check.blockSignals(False)
+        self.service.set_points(self.points_spin.value())
+        self.service.set_limits(
+            self.max_attempts_spin.value(),
+            self.max_minutes_spin.value(),
+            self.shuffle_check.isChecked(),
+        )
+        self._update_limits_hint()
+
+    def _update_limits_hint(self) -> None:
+        attempts = self.max_attempts_spin.value()
+        minutes = self.max_minutes_spin.value()
+        ip_text = "不限同一 IP 测试次数" if attempts <= 0 else f"同一 IP 最多测试 {attempts} 次"
+        time_text = "不限单次考试时长" if minutes <= 0 else f"单次考试最长 {minutes} 分钟"
+        self.limits_hint.setText(f"当前设置：{ip_text}，{time_text}。")
+
+    def _on_limits_changed(self, _value: int = 0) -> None:
+        attempts = int(self.max_attempts_spin.value())
+        minutes = int(self.max_minutes_spin.value())
+        self.cfg["max_attempts_per_ip"] = attempts
+        self.cfg["max_exam_minutes"] = minutes
+        self._save_cfg()
+        self.service.set_limits(attempts, minutes)
+        self._update_limits_hint()
+        self._set_status(f"设置已保存：{self.limits_hint.text()}")
+
+    def _on_shuffle_toggled(self, checked: bool) -> None:
+        self.cfg["shuffle_questions"] = bool(checked)
+        self._save_cfg()
+        self.service.set_limits(shuffle_questions=bool(checked))
+        self._set_status("已开启打乱出题顺序：下一位开始测试的考生将拿到不同顺序" if checked else "已关闭打乱出题顺序")
+
+    def _check_timeouts(self) -> None:
+        """定时器回调：把到期的会话标记结束并立即推送 exam_timeout。"""
+        for target, payload in self.service.check_timeouts():
+            self.bridge.send_json(target, payload)
+
+    def start_server(self, initial_error_ok: bool = False) -> bool:
+        ip = self.current_ip() or "127.0.0.1"
+        port = self.port_spin.value()
+        ok, err = self.bridge.start(port)
+        if not ok:
+            self._set_listening(False)
+            self.cfg["lan_ip"] = ip
+            self._save_cfg()
+            if not initial_error_ok:
+                QMessageBox.warning(self, "无法监听端口", f"端口 {port} 启动失败：{err}\n请更换端口后点击“应用并重启监听”。")
+            self._set_status(f"端口 {port} 监听失败：{err}")
+            return False
+        self.cfg["lan_ip"] = ip
+        self.cfg["port"] = int(self.bridge.port())
+        self._save_cfg()
+        self._set_listening(True)
+        self._update_ip_hint()
+        self._set_status(f"服务已启动，监听 {ip}:{self.bridge.port()}")
+        return True
+
+    def _apply_port(self) -> None:
+        new_port = self.port_spin.value()
+        if self._listening and self.bridge.port() == new_port:
+            self._set_status(f"当前已在端口 {new_port} 监听，无需重启")
+            return
+        old_port = self.bridge.port() if self._listening else int(self.cfg.get("port", 7891))
+        was_running = self._listening
+        # 先停止旧监听，再尝试新端口
+        if was_running:
+            self.bridge.stop()
+            self.service.stop_exam()
+            self._sync_exam_button()
+            self.refresh_table()
+        ok, err = self.bridge.start(new_port)
+        if not ok:
+            # 新端口失败：回滚到原端口（若原端口仍可用）
+            restored = False
+            if was_running:
+                ok2, _ = self.bridge.start(old_port)
+                if ok2:
+                    restored = True
+                    self._set_listening(True)
+                    self._update_ip_hint()
+            if not restored:
+                self._set_listening(False)
+            QMessageBox.warning(
+                self, "端口启动失败",
+                f"端口 {new_port} 启动失败：{err}\n" + (f"已恢复在原端口 {old_port} 监听。" if restored else "请更换其他端口后重试。"),
+            )
+            return
+        self.cfg["port"] = int(self.bridge.port())
+        self._save_cfg()
+        self._set_listening(True)
+        self._update_ip_hint()
+        self._set_status(f"已切换端口并重启监听：{self.bridge.port()}，考试状态已重置，请重新生成客户端 HTML")
+
+    # ------------------------------------------------------------------ 题库
+    def _reload_file_choices(self) -> None:
+        files = [f for f in self.cfg.get("files", []) if Path(f).is_file()]
+        self.cfg["files"] = files
+        active = self.cfg.get("active_file", "")
+        if active not in files:
+            active = files[0] if files else ""
+        self.cfg["active_file"] = active
+        self.file_combo.blockSignals(True)
+        self.file_combo.clear()
+        for f in files:
+            self.file_combo.addItem(_short_name(f), f)
+        if active:
+            self.file_combo.setCurrentIndex(files.index(active))
+        self.file_combo.blockSignals(False)
+        self._apply_active_file(active, save=False)
+
+    def _on_file_changed(self, _index: int) -> None:
+        path = self.file_combo.currentData() or ""
+        if path and path != self.cfg.get("active_file", ""):
+            self._apply_active_file(path, save=True)
+
+    def _apply_active_file(self, path: str, save: bool) -> None:
+        if not path:
+            self._questions = []
+            self.cfg["active_file"] = ""
+            self.bank_info.setText("尚未导入题目文件。点击“导入题目文件”添加 JSON 题库。")
+            self._set_exam_running(False, silent=True)
+            return
+        try:
+            questions = load_questions(path)
+        except QuestionFileError as exc:
+            self._questions = []
+            self.cfg["active_file"] = ""
+            self.bank_info.setText(f"题目文件无法加载：{_short_name(path)} —— {exc}")
+            self._set_exam_running(False, silent=True)
+            if save:
+                self._save_cfg()
+            return
+        self._questions = questions
+        self.cfg["active_file"] = path
+        self.service.set_questions(questions)
+        self.bank_info.setText(
+            f"已加载 {_short_name(path)}：共 {len(questions)} 题，首题 id = {questions[0]['id']}，末题 id = {questions[-1]['id']}。"
+            "下发给客户端的数据已去除 answer 字段。"
+        )
+        # 切换题库后结束当前考试，等待老师重新点击“开始考试”
+        if self.service.state.running:
+            self._set_exam_running(False, silent=True)
+            self.exam_hint.setText("题目文件已切换，考试已结束。请确认后重新点击“开始考试”。")
+        if save:
+            self._save_cfg()
+            self._set_status(f"当前题目文件：{_short_name(path)}（共 {len(questions)} 题）")
+
+    def _import_files(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(self, "导入题目文件（可多选）", str(questions_dir()) if questions_dir().is_dir() else str(Path.home()), "JSON 题目文件 (*.json);;所有文件 (*.*)")
+        if not paths:
+            return
+        added, errors = 0, []
+        files = list(self.cfg.get("files", []))
+        for p in paths:
+            p = str(Path(p).resolve())
+            try:
+                questions = load_questions(p)
+            except QuestionFileError as exc:
+                errors.append(f"{Path(p).name}：{exc}")
+                continue
+            if p not in files:
+                files.append(p)
+            added += 1
+            if not self.cfg.get("active_file"):
+                self.cfg["active_file"] = p
+        self.cfg["files"] = files
+        self._save_cfg()
+        self._reload_file_choices()
+        if self.file_combo.count():
+            self.file_combo.setCurrentIndex(files.index(self.cfg["active_file"]))
+        if errors:
+            QMessageBox.warning(self, "部分文件导入失败", "\n".join(errors))
+        if added:
+            self._set_status(f"已导入 {added} 个题目文件")
+        elif not errors:
+            self._set_status("所选文件已在列表中")
+
+    def _remove_file(self) -> None:
+        idx = self.file_combo.currentIndex()
+        if idx < 0:
+            return
+        path = self.file_combo.currentData()
+        files = [f for f in self.cfg.get("files", []) if f != path]
+        self.cfg["files"] = files
+        if self.cfg.get("active_file") == path:
+            self.cfg["active_file"] = files[0] if files else ""
+        self._save_cfg()
+        self._reload_file_choices()
+        self._set_status(f"已从列表移除 {_short_name(path)}（不会删除磁盘文件）")
+
+    # ------------------------------------------------------------------ 考试控制
+    def _sync_exam_button(self) -> None:
+        running = self.service.state.running
+        self.btn_exam.setText("停止考试" if running else "开始考试")
+        self.btn_exam.setProperty("running", "true" if running else "false")
+        self.btn_exam.style().unpolish(self.btn_exam)
+        self.btn_exam.style().polish(self.btn_exam)
+
+    def _set_exam_running(self, running: bool, silent: bool = False) -> None:
+        if running:
+            self.service.start_exam(self._questions, self.points_spin.value())
+            self.exam_hint.setText(
+                f"考试进行中：共 {len(self._questions)} 题，每题 {self.points_spin.value()} 分，满分 {len(self._questions) * self.points_spin.value()} 分。"
+                "已允许向客户端下发题目。"
+                + ("已开启打乱出题顺序。" if self.shuffle_check.isChecked() else "")
+            )
+            # 新一轮开始：主动推送给在线客户端，使“次数已用完”的客户端恢复可用
+            for target, payload in self.service.exam_started_notifications():
+                self.bridge.send_json(target, payload)
+        else:
+            was_running = self.service.state.running
+            self.service.stop_exam()
+            if was_running:
+                # 主动通知所有已连接客户端，无需等它们下一次请求
+                self.bridge.broadcast_json({"type": "exam_stopped", "message": EXAM_STOPPED})
+            if not silent:
+                self.exam_hint.setText("考试已结束：不再下发题目数据。重新开始将清空本轮成绩与进度。")
+        self._sync_exam_button()
+        self.refresh_table()
+
+    def _toggle_exam(self) -> None:
+        if self.service.state.running:
+            self._set_exam_running(False)
+            self._set_status("考试已结束，已通知在线客户端“考试已停止”")
+            return
+        if not self._questions:
+            QMessageBox.information(self, "没有题目", "请先导入并选择一个可用的题目文件，再开始考试。")
+            return
+        self.cfg["points_per_question"] = self.points_spin.value()
+        self._save_cfg()
+        self._set_exam_running(True)
+        self._set_status(f"考试已开始：共 {len(self._questions)} 题，每题 {self.points_spin.value()} 分")
+
+    def _on_points_changed(self, value: int) -> None:
+        self.cfg["points_per_question"] = int(value)
+        self._save_cfg()
+        if self.service.state.running:
+            self.service.set_points(int(value))
+            self.exam_hint.setText(
+                f"考试进行中：共 {len(self._questions)} 题，每题 {value} 分，满分 {len(self._questions) * value} 分。"
+            )
+
+    # ------------------------------------------------------------------ WebSocket 事件
+    def _find_session_row(self, cid: str) -> int:
+        try:
+            return self._row_ids.index(cid)
+        except ValueError:
+            return -1
+
+    def _on_client_connected(self, cid: str, ip: str) -> None:
+        self.service.client_connected(cid, ip)
+        self._set_status(f"客户端已连接：{ip}")
+
+    def _on_client_disconnected(self, cid: str) -> None:
+        self.service.client_disconnected(cid)
+
+    def _on_message(self, cid: str, ip: str, payload: Any) -> None:
+        for target, reply in self.service.handle(cid, ip, payload):
+            self.bridge.send_json(target, reply)
+
+    # ------------------------------------------------------------------ 表格刷新
+    def refresh_table(self) -> None:
+        sessions = list(self.service.sessions.values())
+        total_q = self.service.state.total
+        running = self.service.state.running
+
+        # 同一 IP 重复登录（刷新页面/重连）：合并为一行，显示该 IP 最后一次的状态
+        merged: dict[str, Any] = {}
+        for s in sessions:
+            merged[s.ip] = s  # 后出现的覆盖先出现的，即保留最后一次
+        rows = list(merged.values())
+
+        # 当前测试人：优先显示正在答题的人，其次是最近提交/最近开始的人
+        active = [s for s in rows if s.connected and not s.finished and s.started_at is not None]
+        if active:
+            cur = max(active, key=lambda s: s.started_at or 0)
+            self.dash_title.setText(f"当前测试人：{cur.name or '未填写姓名'}")
+        else:
+            self.dash_title.setText("当前测试人：—")
+        online = sum(1 for s in rows if s.connected)
+        submitted = sum(1 for s in rows if s.finished)
+        self.dash_sub.setText(f"在线客户端 {online} 人 · 已提交 {submitted} 人")
+
+        self._row_ids = [s.client_id for s in rows]
+        self.table.setRowCount(len(rows))
+        for row, s in enumerate(rows):
+            if s.rejected:
+                status = "次数已用完"
+                progress = "—"
+                score = "—"
+                color = QColor("#b42318")
+            elif s.finished:
+                status = "已超时" if s.timed_out else "已结束"
+                progress = f"{total_q}/{total_q}"
+                score = f"分数：{s.score}"
+                color = QColor("#b45309") if s.timed_out else QColor("#0f7b4f")
+            elif not s.connected:
+                status = "已断开"
+                progress = (f"{s.current_index}/{total_q}" if s.current_index and total_q else "—")
+                score = "—"
+                color = QColor("#94a3b8")
+            elif not running and s.current_index == 0 and s.answered == 0 and s.started_at is None:
+                status = "已连接"
+                progress = "—"
+                score = "—"
+                color = QColor("#64748b")
+            elif s.started_at is not None or s.current_index > 0:
+                status = "答题中"
+                progress = f"{s.current_index}/{total_q}" if total_q else "—"
+                score = "—"
+                color = QColor("#1d4ed8")
+            else:
+                status = "等待开始"
+                progress = "—"
+                score = "—"
+                color = QColor("#64748b")
+
+            values = [s.name or "—", s.ip, progress, status, score]
+            for col, text in enumerate(values):
+                item = QTableWidgetItem(text)
+                item.setTextAlignment(Qt.AlignCenter)
+                if col == 0:
+                    item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+                item.setForeground(color)
+                self.table.setItem(row, col, item)
+
+    # ------------------------------------------------------------------ 生成客户端
+    def _generate_client(self) -> None:
+        ip = self.current_ip()
+        if not ip:
+            QMessageBox.warning(self, "没有可用地址", "未扫描到本机内网 IP，请点击“重新扫描”。")
+            return
+        if not self._listening:
+            QMessageBox.warning(self, "服务未启动", "请先成功启动服务监听，再生成客户端 HTML。")
+            return
+        port = self.bridge.port()
+        try:
+            target = generate_client(ip, port, generated_dir())
+        except OSError as exc:
+            QMessageBox.warning(self, "生成失败", f"写入客户端文件失败：{exc}")
+            return
+        self._set_status(f"客户端已生成：{target}（ws://{ip}:{port}）")
+        box = QMessageBox(self)
+        box.setWindowTitle("客户端 HTML 已生成")
+        box.setIcon(QMessageBox.Information)
+        box.setText(f"已生成单文件客户端：\n{target}\n\n连接地址：ws://{ip}:{port}\n\n把该 HTML 发送到局域网内的学生电脑，用浏览器打开即可。")
+        open_dir = box.addButton("打开所在文件夹", QMessageBox.ActionRole)
+        box.addButton("确定", QMessageBox.AcceptRole)
+        box.exec()
+        if box.clickedButton() is open_dir:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target.parent)))
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._timeout_timer.stop()
+        self.bridge.stop()
+        super().closeEvent(event)

@@ -1,0 +1,396 @@
+"""新增功能端到端测试：两页界面、去箭头 SpinBox、IP 重测限制、最长测试时间、停止考试主动通知。
+
+运行：set QT_QPA_PLATFORM=offscreen && python -m unittest tests.test_ui_features -v
+"""
+from __future__ import annotations
+
+import json
+import os
+import queue
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QStackedWidget, QSpinBox
+from websockets.sync.client import connect
+
+from app.config import load_config
+from app.ui import MainWindow
+from tests.test_qt_e2e import QUESTION_FILE, free_port
+
+
+class UiFeatureTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.qt = QApplication.instance() or QApplication([sys.argv[0]])
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg_path = Path(self.tmp.name) / "config.json"
+        self.port = free_port()
+        files = [str(QUESTION_FILE.resolve())]
+        self.cfg_path.write_text(json.dumps({
+            "lan_ip": "127.0.0.1", "port": self.port, "points_per_question": 5,
+            "files": files, "active_file": files[0], "initialized": True,
+        }, ensure_ascii=False), encoding="utf-8")
+        self.win = MainWindow(config_path=self.cfg_path, auto_start=False)
+        self.win.port_spin.setValue(self.port)
+        self.assertTrue(self.win.start_server(initial_error_ok=True))
+        self._commands: queue.Queue = queue.Queue()
+
+    def tearDown(self):
+        self.win.bridge.stop()
+        self.win.close()
+        self.win.deleteLater()
+        self.qt.processEvents()
+        self.tmp.cleanup()
+
+    # ---- 主线程执行器 ----
+    def _run_in_main(self, fn):
+        box: dict = {}
+        done = threading.Event()
+
+        def wrapper():
+            try:
+                box["value"] = fn()
+            except BaseException as exc:  # noqa: BLE001
+                box["error"] = exc
+            finally:
+                done.set()
+
+        self._commands.put(wrapper)
+        if not done.wait(8):
+            raise AssertionError("主线程执行超时")
+        if "error" in box:
+            raise box["error"]
+        return box.get("value")
+
+    def _run_worker(self, fn, timeout: float = 20):
+        errors: list[BaseException] = []
+        done = threading.Event()
+
+        def worker():
+            try:
+                fn()
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+            finally:
+                done.set()
+
+        timer = QTimer()
+        timer.timeout.connect(lambda: self._drain())
+        timer.start(10)
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        deadline = time.time() + timeout
+        while not done.is_set() and time.time() < deadline:
+            self.qt.processEvents()
+            time.sleep(0.01)
+        timer.stop()
+        self._drain()
+        t.join(1)
+        if errors:
+            raise errors[0]
+        self.assertTrue(done.is_set(), "E2E 超时")
+        self.qt.processEvents()
+
+    def _drain(self):
+        while True:
+            try:
+                fn = self._commands.get_nowait()
+            except queue.Empty:
+                return
+            fn()
+
+    @staticmethod
+    def _recv_type(ws, want: str, timeout: float = 5):
+        """读取消息直到拿到指定 type（忽略服务端主动推送的 exam_started 等广播）。"""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            msg = json.loads(ws.recv(timeout=timeout))
+            if msg.get("type") == want:
+                return msg
+        raise AssertionError(f"没有收到 {want} 类型的消息")
+
+    # ---- 1. 两页布局 / 去箭头 / 设置持久化 ----
+    def test_two_pages_spinboxes_and_limit_settings(self):
+        win = self.win
+        self.assertIsInstance(win.pages, QStackedWidget)
+        self.assertEqual(win.pages.count(), 2)
+        self.assertEqual(win.pages.currentIndex(), 0)
+        self.assertEqual(win.pages.currentWidget(), win.page_manage)
+
+        # 管理页面：考试控制、题库管理、实时状态
+        for w in (win.btn_exam, win.points_spin, win.file_combo, win.btn_import, win.btn_remove,
+                  win.bank_info, win.btn_gen, win.exam_hint, win.dash_title, win.dash_sub, win.table):
+            self.assertTrue(win.page_manage.isAncestorOf(w), w)
+        # 设置页面：网络设置 + 两个新限制
+        for w in (win.ip_combo, win.ip_hint, win.port_spin, win.btn_apply_port,
+                  win.max_attempts_spin, win.max_minutes_spin, win.shuffle_check):
+            self.assertTrue(win.page_settings.isAncestorOf(w), w)
+
+        # 点击导航切换页面并刷新选中样式
+        win.nav_settings.click()
+        self.assertEqual(win.pages.currentIndex(), 1)
+        self.assertEqual(win.pages.currentWidget(), win.page_settings)
+        self.assertEqual(win.nav_settings.property("active"), "true")
+        self.assertEqual(win.nav_manage.property("active"), "false")
+        win.nav_manage.click()
+        self.assertEqual(win.pages.currentIndex(), 0)
+        self.assertEqual(win.nav_manage.property("active"), "true")
+
+        # 所有 QSpinBox 均无上下箭头
+        spins = win.findChildren(QSpinBox)
+        self.assertGreaterEqual(len(spins), 4)
+        for sp in spins:
+            self.assertEqual(sp.buttonSymbols(), QAbstractSpinBox.NoButtons, sp.objectName() or sp.toolTip())
+        self.assertEqual(win.points_spin.buttonSymbols(), QAbstractSpinBox.NoButtons)
+        self.assertEqual(win.port_spin.buttonSymbols(), QAbstractSpinBox.NoButtons)
+
+        # 默认不限
+        self.assertEqual((win.max_attempts_spin.value(), win.max_minutes_spin.value()), (0, 0))
+        self.assertEqual((win.service.state.max_attempts_per_ip, win.service.state.max_exam_minutes), (0, 0))
+
+        # 修改设置：立即保存并同步到服务
+        win.max_attempts_spin.setValue(3)
+        win.max_minutes_spin.setValue(45)
+        cfg = load_config(self.cfg_path)
+        self.assertEqual((cfg["max_attempts_per_ip"], cfg["max_exam_minutes"]), (3, 45))
+        self.assertEqual((win.service.state.max_attempts_per_ip, win.service.state.max_exam_minutes), (3, 45))
+        self.assertIn("3", win.limits_hint.text())
+        self.assertIn("45", win.limits_hint.text())
+
+        # 范围限制与回到不限
+        win.max_attempts_spin.setValue(9999)
+        self.assertEqual(win.max_attempts_spin.value(), 999)
+        win.max_minutes_spin.setValue(99999)
+        self.assertEqual(win.max_minutes_spin.value(), 1440)
+        # 设置过数值后仍可调回“不限制”：按钮与直接输入 0 两条路径
+        win.btn_attempts_reset.click()
+        self.assertEqual(win.max_attempts_spin.value(), 0)
+        win.btn_minutes_reset.click()
+        self.assertEqual(win.max_minutes_spin.value(), 0)
+        cfg = load_config(self.cfg_path)
+        self.assertEqual((cfg["max_attempts_per_ip"], cfg["max_exam_minutes"]), (0, 0))
+        self.assertEqual((win.service.state.max_attempts_per_ip, win.service.state.max_exam_minutes), (0, 0))
+        self.assertIn("不限", win.limits_hint.text())
+
+        # 打乱出题顺序开关：保存、同步到服务、并在重启窗口后保留
+        self.assertFalse(win.shuffle_check.isChecked())
+        self.assertFalse(win.service.state.shuffle_questions)
+        win.shuffle_check.setChecked(True)
+        self.assertTrue(load_config(self.cfg_path)["shuffle_questions"])
+        self.assertTrue(win.service.state.shuffle_questions)
+        win.shuffle_check.setChecked(False)
+        self.assertFalse(load_config(self.cfg_path)["shuffle_questions"])
+        self.assertFalse(win.service.state.shuffle_questions)
+        win.shuffle_check.setChecked(True)
+        win.max_attempts_spin.setValue(7)
+        win.max_minutes_spin.setValue(90)
+        self.assertEqual((win.service.state.max_attempts_per_ip, win.service.state.max_exam_minutes), (7, 90))
+        win.max_attempts_spin.setValue(0)
+        win.max_minutes_spin.setValue(0)
+        self.assertEqual((win.service.state.max_attempts_per_ip, win.service.state.max_exam_minutes), (0, 0))
+        cfg = load_config(self.cfg_path)
+        self.assertEqual((cfg["max_attempts_per_ip"], cfg["max_exam_minutes"]), (0, 0))
+
+        # 重新打开窗口时载入已保存的限制
+        win.max_attempts_spin.setValue(2)
+        win.max_minutes_spin.setValue(30)
+        win2 = MainWindow(config_path=self.cfg_path, auto_start=False)
+        try:
+            self.assertEqual((win2.max_attempts_spin.value(), win2.max_minutes_spin.value()), (2, 30))
+            self.assertEqual((win2.service.state.max_attempts_per_ip, win2.service.state.max_exam_minutes), (2, 30))
+            self.assertTrue(win2.shuffle_check.isChecked())
+            self.assertTrue(win2.service.state.shuffle_questions)
+        finally:
+            win2.bridge.stop()
+            win2.close()
+            win2.deleteLater()
+
+    # ---- 同一 IP 合并为一行 ----
+    def test_same_ip_rows_are_merged(self):
+        win = self.win
+        svc = win.service
+        svc.start_exam(win._questions, 5)
+        svc.client_connected("c1", "10.0.0.5")
+        svc.handle("c1", "10.0.0.5", {"type": "set_name", "name": "张三"})
+        svc.handle("c1", "10.0.0.5", {"type": "get_question", "index": 2})
+        svc.client_disconnected("c1")
+        svc.client_connected("c2", "10.0.0.5")
+        svc.client_connected("c3", "10.0.0.6")
+        win.refresh_table()
+        # 同一 IP 只保留一行，且显示最后一次（新连接）的状态
+        self.assertEqual(win.table.rowCount(), 2)
+        self.assertEqual(sorted(win._row_ids), ["c2", "c3"])
+        row = win._row_ids.index("c2")
+        texts = [win.table.item(row, c).text() for c in range(5)]
+        self.assertEqual(texts[:2], ["张三", "10.0.0.5"])
+        self.assertEqual(texts[3], "答题中")
+        # 被合并的旧会话不出现在表格里
+        self.assertNotIn("c1", win._row_ids)
+
+    # ---- 达到重测上限的会话在表格里标为“次数已用完” ----
+    def test_rejected_session_status_in_table(self):
+        win = self.win
+        svc = win.service
+        svc.set_limits(max_attempts_per_ip=1)
+        svc.start_exam(win._questions, 5)
+        svc.client_connected("c1", "10.0.0.7")
+        svc.handle("c1", "10.0.0.7", {"type": "set_name", "name": "张三"})
+        svc.client_connected("c2", "10.0.0.7")
+        res = svc.handle("c2", "10.0.0.7", {"type": "set_name", "name": "李四"})[0][1]
+        self.assertEqual(res.get("code"), "retest_limit")
+        win.refresh_table()
+        self.assertEqual(win.table.rowCount(), 1)
+        texts = [win.table.item(0, c).text() for c in range(5)]
+        self.assertEqual(texts[3], "次数已用完")
+
+    # ---- 2. 停止考试：已连接客户端无需请求即可立即收到 exam_stopped ----
+    def test_exam_stopped_is_pushed_immediately(self):
+        errors: list[BaseException] = []
+        log: list[str] = []
+
+        def worker():
+            try:
+                with connect(f"ws://127.0.0.1:{self.port}", open_timeout=5) as ws:
+                    ws.send(json.dumps({"type": "hello"}))
+                    assert self._recv_type(ws, "handshake")["type"] == "handshake"
+                    self._run_in_main(lambda: self.win.btn_exam.click())
+                    ws.send(json.dumps({"type": "set_name", "name": "张三"}))
+                    ack = self._recv_type(ws, "name_ack")
+                    assert ack["name"] == "张三", ack
+                    ws.send(json.dumps({"type": "get_question", "index": 1}))
+                    assert self._recv_type(ws, "question")["type"] == "question"
+                    log.append("answering before stop")
+
+                    # 服务端点击“停止考试”，客户端不发送任何请求，直接阻塞等待推送
+                    self._run_in_main(lambda: self.win.btn_exam.click())
+                    pushed = self._recv_type(ws, "exam_stopped")
+                    assert pushed == {"type": "exam_stopped", "message": "考试已停止"}, pushed
+                    log.append("pushed exam_stopped immediately")
+
+                    # 停止后请求仍被拦截
+                    ws.send(json.dumps({"type": "get_count"}))
+                    assert self._recv_type(ws, "error") == {"type": "error", "message": "考试未开始"}
+                    # 按钮恢复为“开始考试”
+                    assert self._run_in_main(lambda: self.win.btn_exam.text()) == "开始考试"
+
+                    # 再开始一轮：状态被清空，正常的停止不再误发第二次通知
+                    self._run_in_main(lambda: self.win.btn_exam.click())
+                    assert self._run_in_main(lambda: self.win.btn_exam.text()) == "停止考试"
+                    ws.send(json.dumps({"type": "get_count"}))
+                    resumed = self._recv_type(ws, "question_count")
+                    assert resumed["type"] == "question_count" and resumed["total"] == 5, resumed
+                    assert self._run_in_main(lambda: self.win.service.state.running)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        self._run_worker(worker)
+        if errors:
+            raise errors[0]
+
+    # ---- 3. 最长测试时间：定时器到点主动推送 exam_timeout ----
+    def test_exam_timeout_is_pushed_by_timer(self):
+        errors: list[BaseException] = []
+        log: list[str] = []
+
+        def worker():
+            try:
+                with connect(f"ws://127.0.0.1:{self.port}", open_timeout=5) as ws:
+                    ws.send(json.dumps({"type": "hello"}))
+                    assert self._recv_type(ws, "handshake")["type"] == "handshake"
+                    # 通过设置页把单次最长测试时间设为 1 分钟（会保存到配置并同步到服务）
+                    self._run_in_main(lambda: self.win.max_minutes_spin.setValue(1))
+                    self._run_in_main(lambda: self.win.btn_exam.click())
+                    ws.send(json.dumps({"type": "set_name", "name": "张三"}))
+                    ack = self._recv_type(ws, "name_ack")
+                    assert ack["name"] == "张三", ack
+                    ws.send(json.dumps({"type": "get_question", "index": 1}))
+                    assert self._recv_type(ws, "question")["type"] == "question"
+                    log.append("started, waiting for server timeout push")
+
+                    # 把该会话的开始时刻前移 61 秒，模拟已到期；前端句柄在服务 Qt 事件循环里被定时器发现
+                    cid = self._run_in_main(lambda: list(self.win.service.sessions)[0])
+                    self._run_in_main(lambda: setattr(self.win.service.sessions[cid], "started_at", time.time() - 61))
+                    pushed = self._recv_type(ws, "exam_timeout", 6)
+                    assert pushed["type"] == "exam_timeout" and pushed["message"] == "考试时间已到", pushed
+                    assert pushed["elapsed_ms"] >= 60000, pushed
+                    log.append(f"pushed exam_timeout: {pushed}")
+
+                    # 超时后继续答题/提交被拒绝
+                    ws.send(json.dumps({"type": "get_question", "index": 2}))
+                    assert self._recv_type(ws, "error") == {"type": "error", "message": "考试时间已到"}
+                    ws.send(json.dumps({"type": "get_count"}))
+                    assert self._recv_type(ws, "error") == {"type": "error", "message": "考试时间已到"}
+
+                    # 服务端表格显示超时状态与 0 分
+                    row = self._run_in_main(lambda: self._row_values("first"))
+                    assert row == ["张三", "127.0.0.1", "5/5", "已超时", "分数：0"], row
+                    log.append(f"timeout row: {row}")
+                    cfg = load_config(self.cfg_path)
+                    assert cfg["max_exam_minutes"] == 1, cfg
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        self._run_worker(worker)
+        if errors:
+            raise errors[0]
+
+    def _row_values(self, which: str = "first") -> list[str]:
+        cid = list(self.win.service.sessions)[0 if which == "first" else -1]
+        row = self.win._row_ids.index(cid)
+        return [self.win.table.item(row, c).text() for c in range(5)]
+
+    # ---- 4. 同一 IP 重测次数限制 ----
+    def test_retest_limit_blocks_extra_connection_from_same_ip(self):
+        errors: list[BaseException] = []
+        log: list[str] = []
+
+        def worker():
+            try:
+                self._run_in_main(lambda: self.win.max_attempts_spin.setValue(1))
+                self._run_in_main(lambda: self.win.btn_exam.click())
+                with connect(f"ws://127.0.0.1:{self.port}", open_timeout=5) as ws1:
+                    ws1.send(json.dumps({"type": "hello"}))
+                    assert self._recv_type(ws1, "handshake")["type"] == "handshake"
+                    ws1.send(json.dumps({"type": "set_name", "name": "张三"}))
+                    ack = self._recv_type(ws1, "name_ack")
+                    assert ack["name"] == "张三", ack
+                    log.append("first attempt allowed")
+                    with connect(f"ws://127.0.0.1:{self.port}", open_timeout=5) as ws2:
+                        ws2.send(json.dumps({"type": "hello"}))
+                        assert self._recv_type(ws2, "handshake")["type"] == "handshake"
+                        ws2.send(json.dumps({"type": "set_name", "name": "李四"}))
+                        err = self._recv_type(ws2, "error")
+                        assert err["type"] == "error" and err.get("code") == "retest_limit", err
+                        assert "重测次数" in err["message"], err
+                        log.append(f"second attempt blocked: {err['message']}")
+                        ws2.send(json.dumps({"type": "get_question", "index": 1}))
+                        err2 = self._recv_type(ws2, "error")
+                        assert err2["type"] == "error" and err2.get("code") == "retest_limit", err2
+                    # 第一条连接仍可继续答题
+                    ws1.send(json.dumps({"type": "get_question", "index": 1}))
+                    assert self._recv_type(ws1, "question")["type"] == "question"
+                    self._run_in_main(lambda: self.win.btn_exam.click())
+                    log.append("first connection unaffected")
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        self._run_worker(worker)
+        if errors:
+            raise errors[0]
+
+
+if __name__ == "__main__":
+    unittest.main()

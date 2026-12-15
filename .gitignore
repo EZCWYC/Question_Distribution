@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# PyInstaller
+build/
+*.spec.bak
+
+# 运行时生成的数据与产物（exe 除外）
+data/
+generated/
+dist/data/
+dist/generated/
+dist/questions/
+
+# 日志与临时文件
+*.log
+*.tmp
+test_log.txt
+build_log.txt
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store
+verify_log.txt
+*_log.txt
+

@@ -1,0 +1,136 @@
+# 信息技术测试 · 题目分发系统
+
+局域网内的在线测试系统：**服务端**是 PySide6（Qt）桌面程序，**客户端**是单个 HTML 文件（纯离线、内联 CSS/JS、无任何外部依赖），学生用浏览器打开即可答题。
+
+## 目录结构
+
+```
+Question_Distribution/
+├─ app.py / main.py          启动入口（等价）
+├─ app/
+│  ├─ entry.py               QApplication 启动、首次初始化示例题库
+│  ├─ ui.py                  服务端主窗口
+│  ├─ ws_server.py           Qt WebSocket 传输层（QWebSocketServer）
+│  ├─ server_core.py         考试状态机（握手、题目下发、计分）
+│  ├─ questions.py           题库校验、去除 answer 的题目数据
+│  ├─ client_template.html   单文件客户端模板（内联 CSS/JS）
+│  ├─ client_builder.py      把服务端 IP 与端口注入模板并生成 HTML
+│  ├─ netinfo.py             扫描本机内网 IP
+│  ├─ config.py / paths.py   配置读写与路径解析
+├─ questions/                示例题库（JSON）
+├─ generated/                生成的客户端 HTML 输出目录
+├─ data/config.json          运行配置（自动创建）
+└─ tests/                    单元测试、Qt 端到端、真实浏览器端到端
+```
+
+## 运行服务端
+
+```powershell
+cd D:\桌面\Question_Distribution
+python app.py
+```
+
+- 首次启动会自动导入 `questions/` 下的示例题库，并扫描本机内网 IP 保存到 `data/config.json`。
+- 默认监听 `0.0.0.0:7891`，可在界面修改端口后点击“应用并重启监听”（监听失败会自动提示并恢复原端口）。
+- 界面左侧为导航，右侧内容分成 **两个页面**（点击左侧“管理页面” / “设置”切换）：
+  - **管理页面**：
+    - **考试控制**：设置每题分数；点击 **开始考试** 后才允许下发题目，未开始时所有题目相关请求返回 `{"type":"error","message":"考试未开始"}`；再次点击按钮变为 **停止考试**，服务端会立即向所有在线客户端推送 `exam_stopped`（客户端马上显示“考试已停止”，无需等下一次请求）。
+    - **题库管理**：可多选导入 JSON 题目文件；用下拉框选择当前要下发的文件；“开始考试”后切换文件会自动结束本轮考试。
+    - **生成客户端 HTML**：把当前选择的 IP 和**实际监听端口**写入 `generated/client_<IP>_<端口>.html`，将该文件发给学生用 Edge/Chrome/Firefox 打开即可。
+    - **实时状态**：显示当前测试人、在线/已提交人数，以及每个客户端的姓名、IP、进度（如 `5/5`）、状态（已连接 / 等待开始 / 答题中 / 已结束 / 已超时 / 次数已用完 / 已断开）、分数（`分数：N`）。**同一 IP 只占一行**：刷新页面或断线重连产生的多个连接会合并显示，并展示该 IP 最后一次的状态。
+  - **设置页面**：
+    - **服务端网络**：选择本机内网 IP（可重新扫描）、修改监听端口并应用重启。
+    - **考试限制**：
+      - **同一 IP 最多测试次数**（`max_attempts_per_ip`，0–999，默认 `0` 不限）：按客户端 IP 统计每轮考试的测试次数。设为 N 时共可开始 N 次（即 N−1 次重测）；同一 IP 的不同浏览器/标签页共用额度；超出上限时新请求返回带 `code: "retest_limit"` 的错误，客户端回到欢迎页并提示原因。每次老师重新点击“开始考试”后重新计数。填入 0 或点击旁边的 **恢复不限制** 按钮即可重新变为不限次数。
+      - **单次考试最长测试时间**（`max_exam_minutes`，0–1440 分钟，默认 `0` 不限）：从每位考生点击“开始答题”的时刻单独计时；到期后服务端由定时器自动结束该考生作答（状态“已超时”、分数 0）并主动推送 `exam_timeout`，后续答题/提交请求返回“考试时间已到”。老师重新开始后重新计时。填入 0 或点击 **恢复不限制** 即可取消时限。
+    - **出题顺序**：
+      - **打乱出题顺序**（`shuffle_questions`，默认关闭）：开启后每位考生拿到同一批题目的**不同顺序**（同一 IP 的每次重测也重新洗牌），避免抄袭。客户端显示的题号仍是 **第 1 / N 题** 递增，不会暴露题目的原始 `id`；交卷时按题目 `id` 计分，与顺序无关。
+    - 修改任一设置后立即保存到 `data/config.json` 并同步到当前服务，无需重启监听。
+- 所有数值输入框（每题分数、监听端口、限制次数/分钟）均不显示上下箭头，可直接键入数值。
+- 可选参数：`python app.py --port 9000`（本次使用指定端口）；`--no-autostart` 不自动监听。
+
+> 局域网内其他电脑访问时，请在 Windows 防火墙允许 Python 的专用网络入站，或为 TCP 7891 端口添加入站规则。
+
+## 题目文件格式
+
+```json
+[
+  {
+    "id": 1,
+    "question": "以下哪个是WinUI3的命名空间?",
+    "options": ["Microsoft.UI.Xaml", "System.Windows", "QtWidgets"],
+    "answer": "Microsoft.UI.Xaml"
+  }
+]
+```
+
+- 顶层为非空数组；每题必须有 `id`、`question`、`options`、`answer`，`answer` 必须是 `options` 之一，`id` 不能重复，至少 2 个不重复选项。
+- 格式错误时导入会被拒绝并给出中文原因。
+- 服务端下发给客户端的题目都经过 `public_question()`，只含 `id / question / options`，**不含 `answer`**。
+
+## 客户端交互
+
+1. 打开 HTML 后自动连接 `ws://<服务端IP>:<端口>`（地址已注入文件），发送 `hello`；收到 `handshake` 后弹出 **“成功连接至服务端”**。
+2. 点击 **开始答题**：弹出 **“你的名字是？”** 输入框并把姓名发给服务端；从这一刻起客户端开始计时（服务端也以这次 `set_name` 作为本轮开始时刻，计入 IP 测试次数）。随后请求总题数并显示“共 N 题”；请求第 1 题并显示“第 1 / N 题”。若此时服务端尚未开始考试，页面提示“考试未开始，请等待老师开始考试后重试”，可稍后重新点击“开始答题”。
+   - **同一场考试内同一 IP 只问一次姓名**：姓名提交后服务端会记住该 IP，刷新页面/断线重连或点击“重新测试”时直接沿用，不再弹出输入框（仍可用“修改姓名”按钮手动改）。
+   - 欢迎页会显示 **本轮剩余可测试次数**（不限制时不显示）；答题过程中顶部显示 **本次为第 N 次测试**，并显示 **剩余 mm:ss** 倒计时（不限制时长时不显示）。
+3. 选中选项后点击 **下一题** 才请求下一题（单次只取 1 题）；到达最后一题时按钮变为 **提交答案**。
+4. 点击 **提交答案** 后一次性发送所有题目编号和答案，最后一个 JSON 数据附带 `name`、`ip`、`elapsed_ms`、`elapsed_seconds`、`submitted_at` 等。
+5. 服务端返回分数后，页面正中全屏显示 **分数：N** 与 **测试结束**。
+   - 结果页新增 **重新测试** 按钮，并在按钮下方显示本轮还可重测的次数；点击后无需再次输入姓名即可重新开始一次新的测试，次数用完后按钮变灰并提示“本轮测试次数已用完”。
+   - 结果页还有一个 **返回主界面** 按钮：关闭结果层回到欢迎页，主界面会显示 **上一轮得分：N 分**，同时展示当前剩余次数或“考试已结束”。
+6. 服务端点击 **停止考试** 时，所有在线客户端**立即**收到 `exam_stopped`（带最新剩余次数等状态）并弹出“考试已停止”提示层；点 **返回主界面** 回到欢迎页后，主界面上的次数提示位会显示 **“考试已结束”**（而不是“本轮可测试次数已用完”），等老师重新开始后自动恢复可开始状态。若考生已提交结束，则只同步主界面状态，不打断结果页。
+7. 超过单次最长测试时间时，客户端立即收到 `exam_timeout` 并弹出“考试时间已到”提示层，计时停止、作答被禁止；提示层同样提供 **重新测试** 与 **返回主界面** 按钮。**只要本轮还有剩余次数，超时后依然可以重新测试**（服务端会清掉超时结束状态并重新计时）。
+8. 同一 IP 达到重测次数上限时，服务端返回 `code: "retest_limit"` 的错误，客户端回到欢迎页并明确显示次数上限原因，**同时把“开始答题”置灰**（重新打开页面也会在握手阶段直接置灰）：点了既不会进入题目，服务端也不会为它计时。老师重新开始新一轮时服务端会主动推送 `exam_started`，客户端自动恢复可点状态。
+9. 断线会自动重连；重连后不会重复弹出握手提示。
+
+## WebSocket 协议（JSON 文本）
+
+| 方向 | type | 说明 |
+|---|---|---|
+| C→S | `hello` | 连接后立即发送 |
+| S→C | `handshake` | `{type, message, client_ip, name, ...限制字段}`；`name` 为该 IP 在本场考试中已填过的姓名（无则为空串） |
+| C→S | `get_limits` | 查询剩余次数与剩余时间，返回 `limits` |
+| S→C | `limits` | `{type:"limits", max_attempts, used_attempts, remaining_attempts, max_exam_minutes, remaining_seconds, timed_out, finished, running}` |
+| C→S | `retest` | 同一连接重新测试；未开始考试返回“考试未开始”，次数用完返回 `code:"retest_limit"` |
+| S→C | `retest_ack` | `{type:"retest_ack", name, total, ...限制字段}`，客户端据此直接进入新一轮答题 |
+| C→S | `get_count` | 请求总题数；未开始返回“考试未开始” |
+| S→C | `question_count` | `{type, total, ...限制字段}` |
+| C→S | `get_question` | `{type, index}`，index 从 1 开始；未开始返回“考试未开始” |
+| S→C | `question` | `{type, index, total, question:{id, question, options}, ...限制字段}` |
+| C→S | `set_name` | `{type, name, new_attempt?}`；`new_attempt: true` 表示点“开始答题/重新测试”要开启新一轮，服务端会清掉上一轮的交卷/超时结束状态（次数已用完时仍返回 `retest_limit`） |
+| S→C | `name_ack` | `{type, name, ...限制字段}` |
+| C→S | `submit` | `{type, answers:[{id, answer}], name?, ip?, elapsed_ms?, ...}`；未开始返回“考试未开始” |
+| S→C | `result` | `{type, score, correct, total, points_per_question, name, ip, elapsed_ms, message:"测试结束", ...限制字段}` |
+| C→S | `ping` | 返回 `pong` |
+| S→C | `exam_stopped` | `{type:"exam_stopped", message:"考试已停止", ...限制字段}`；老师点击“停止考试”时主动推送给所有在线客户端，客户端据此把主界面切为“考试已结束” |
+| S→C | `exam_timeout` | `{type:"exam_timeout", message:"考试时间已到", elapsed_ms, ...限制字段}`；达到单次考试最长时长后主动推送，含剩余次数供客户端判断能否重测 |
+| S→C | `exam_started` | `{type:"exam_started", message:"考试已开始", name, ...限制字段}`；老师点击“开始考试”时推送给在线客户端，用于恢复被置灰的“开始答题”并刷新剩余次数 |
+| S→C | `error` | `{type:"error", message}`；达到同一 IP 重测上限时额外带 `code:"retest_limit"` |
+
+限制字段：`max_attempts`（0=不限）、`used_attempts`、`remaining_attempts`（`null`=不限）、`max_exam_minutes`（0=不限）、`remaining_seconds`（`null`=不限）、`timed_out`、`finished`、`running`。客户端只用 `remaining_seconds` 显示倒计时，实际结束仍由服务端判定并主动推送。
+
+计分：`score = 正确题数 × 每题分数`，答案精确匹配；`answers` 必须恰好覆盖全部题目且 id 不重复；重复提交会被拒绝。超时结束的考试分数为 0。
+
+## 打包（单文件 exe）
+
+直接双击或执行 `build.bat`，产物为 `dist\QuestionDistributionServer.exe`（PyInstaller `--onefile --windowed`，约 45 MB，内置 PySide6 界面、客户端 HTML 模板与示例题库）。
+
+- 运行时首次启动会把内置示例题库释放到 exe 同目录的 `questions\`，配置写入 `data\config.json`，生成的客户端 HTML 输出到 `generated\`。
+- exe 支持与源码相同的参数：`--port 9000`、`--no-autostart`。
+- 手工打包等价命令见 `build.bat`；`app/paths.py` 中 frozen 模式通过 `_MEIPASS` 读取内置资源。
+
+## 测试
+
+```powershell
+python -m unittest discover -s tests -v     # 核心逻辑 + Qt 真实 WebSocket 端到端（需 QT_QPA_PLATFORM=offscreen 时请先设置）
+```
+
+- `tests/test_core.py`：题库校验、A-e（去答案）、配置（含新限制键默认/非法回退）、`ExamService` 状态机与计分（含 `stop_exam` 通知、同一 IP 重测次数限制、按会话计时的超时结束）、HTML 生成。
+- `tests/test_qt_e2e.py`：Qt 主窗口 + 真实 WebSocket 连接，覆盖未开始拦截、逐题请求、不泄露答案、提交计分、实时表格、重复提交、非法 JSON、切换端口重启。
+- `tests/test_ui_features.py`：两页布局（`QStackedWidget` 页面归属与切换）、全部 `QSpinBox` 去箭头、限制设置保存/载入/同步与“恢复不限制”、同一 IP 合并为一行、重测超限显示“次数已用完”、停止考试主动推送 `exam_stopped`、定时器主动推送 `exam_timeout` 及表格“已超时”、同一 IP 重测超限拦截。
+- `tests/test_browser_e2e.py` + `tests/browser_e2e.js`：Edge headless + CDP 打开生成的 HTML，真实触发 alert/prompt，验证握手弹窗、姓名输入、开始答题、逐题作答、按钮变“提交答案”、结果居中显示。
+- `tests/browser_retest_e2e.js`（同一文件中的 `test_real_browser_retest_and_limits`）：真实浏览器验证同一 IP 免重复姓名、欢迎页与结果页的剩余次数、顶部剩余时间倒计时、点击“重新测试”直接进入第二轮、次数用尽后按钮禁用。需要本机有 Edge 与 Node 22+。
+- `tests/browser_order_and_exhaust_e2e.js`（同一文件中的 `test_real_browser_shuffle_and_exhausted_restart`）：真实浏览器验证打乱出题顺序（题号仍 1..N 递增、题目内容顺序改变），以及次数用完后刷新页面“开始答题”置灰、无倒计时、等待后仍不进入答题。
+- `tests/browser_back_and_end_e2e.js`（`test_real_browser_back_button_and_exam_end`）：真实浏览器验证结果页“返回主界面”、主界面显示“上一轮得分：N 分”、老师结束考试后主界面显示“考试已结束”、重新开始后恢复可开始。
+- `tests/browser_timeout_retest_e2e.js`（`test_real_browser_timeout_then_retest`）：真实浏览器验证超时提示层的“重新测试/返回主界面”按钮，以及超时后仍可重新测试并重新计时。

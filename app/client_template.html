@@ -1,0 +1,1096 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>信息技术测试 · 答题客户端</title>
+<style>
+  :root {
+    --bg1: #0b1220;
+    --bg2: #13233d;
+    --card: rgba(255, 255, 255, 0.94);
+    --ink: #14213d;
+    --muted: #5b6b88;
+    --primary: #2563eb;
+    --primary-dark: #1d4ed8;
+    --accent: #06b6d4;
+    --ok: #12b76a;
+    --warn: #f59e0b;
+    --err: #ef4444;
+    --line: #e2e8f2;
+    --shadow: 0 24px 60px rgba(4, 12, 30, 0.35);
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    font-family: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+    color: var(--ink);
+    background:
+      radial-gradient(1100px 600px at 12% -10%, #1e3a8a 0%, transparent 60%),
+      radial-gradient(900px 520px at 110% 10%, #0e7490 0%, transparent 55%),
+      linear-gradient(160deg, var(--bg1), var(--bg2));
+    min-height: 100vh;
+    display: flex;
+    justify-content: center;
+    align-items: flex-start;
+    padding: 28px 16px 48px;
+  }
+  .shell { width: min(860px, 100%); }
+
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 6px 6px 20px;
+    color: #e8f0ff;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .logo {
+    width: 42px; height: 42px; border-radius: 13px; flex: none;
+    background: linear-gradient(135deg, #38bdf8, #2563eb);
+    display: grid; place-items: center;
+    box-shadow: 0 8px 22px rgba(37, 99, 235, .45);
+    font-weight: 800; font-size: 20px; color: #fff;
+  }
+  .brand h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: .3px; }
+  .brand p { margin: 2px 0 0; font-size: 12px; color: #9fb3d4; }
+  .status {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 7px 12px; border-radius: 999px;
+    background: rgba(255, 255, 255, .1);
+    border: 1px solid rgba(255, 255, 255, .18);
+    font-size: 12.5px; color: #dbe7fb; white-space: nowrap;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); box-shadow: 0 0 0 4px rgba(245,158,11,.2); }
+  .status.online .dot { background: #34d399; box-shadow: 0 0 0 4px rgba(52,211,153,.2); }
+  .status.offline .dot { background: #f87171; box-shadow: 0 0 0 4px rgba(248,113,113,.2); }
+
+  .card {
+    background: var(--card);
+    border-radius: 22px;
+    box-shadow: var(--shadow);
+    border: 1px solid rgba(255, 255, 255, .6);
+    overflow: hidden;
+    backdrop-filter: blur(8px);
+  }
+  .card-top {
+    display: flex; flex-wrap: wrap; gap: 10px 18px;
+    align-items: center; justify-content: space-between;
+    padding: 18px 26px;
+    background: linear-gradient(90deg, rgba(37, 99, 235, .08), rgba(6, 182, 212, .08));
+    border-bottom: 1px solid var(--line);
+    font-size: 13.5px; color: var(--muted);
+  }
+  .meta b { color: var(--ink); font-weight: 700; }
+  .meta span + span { margin-left: 16px; }
+  .timer { font-variant-numeric: tabular-nums; font-weight: 700; color: var(--primary); }
+
+  .progress { height: 6px; background: #e8eef8; }
+  .progress > i {
+    display: block; height: 100%; width: 0%;
+    background: linear-gradient(90deg, var(--primary), var(--accent));
+    transition: width .35s ease;
+  }
+
+  .body { padding: 30px 30px 34px; min-height: 360px; display: flex; flex-direction: column; }
+
+  /* 欢迎页 */
+  .welcome { margin: auto; text-align: center; padding: 14px 4px; max-width: 560px; }
+  .welcome .badge {
+    display: inline-block; padding: 5px 12px; border-radius: 999px;
+    background: #eef4ff; color: var(--primary); font-size: 12px; font-weight: 700;
+    letter-spacing: .5px; margin-bottom: 14px;
+  }
+  .welcome h2 { margin: 0 0 10px; font-size: clamp(22px, 3.6vw, 30px); letter-spacing: -.2px; }
+  .welcome p { margin: 0 0 8px; color: var(--muted); line-height: 1.75; font-size: 14.5px; }
+  .rules {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px; margin: 22px 0 26px; text-align: left;
+  }
+  .rule {
+    padding: 12px 14px; border-radius: 14px; background: #f6f9ff; border: 1px solid #e8eefb;
+    font-size: 13px; color: #3b4c6b; line-height: 1.55;
+  }
+  .rule b { display: block; color: var(--ink); font-size: 13.5px; margin-bottom: 2px; }
+
+  /* 答题区 */
+  .quiz { display: none; }
+  .quiz.show { display: block; animation: rise .28s ease both; }
+  @keyframes rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+  .q-index { font-size: 12.5px; font-weight: 700; color: var(--primary); letter-spacing: .6px; margin-bottom: 10px; }
+  .q-text { margin: 0 0 20px; font-size: clamp(18px, 2.4vw, 22px); line-height: 1.55; font-weight: 700; letter-spacing: .1px; }
+  .options { display: grid; gap: 11px; }
+  .option {
+    display: flex; align-items: flex-start; gap: 12px;
+    padding: 14px 16px; border-radius: 14px;
+    border: 1.5px solid var(--line); background: #fbfdff;
+    cursor: pointer; user-select: none;
+    transition: border-color .16s ease, background .16s ease, box-shadow .16s ease, transform .16s ease;
+    font-size: 15.5px; line-height: 1.5;
+  }
+  .option:hover { border-color: #b9cdf7; background: #f5f9ff; }
+  .option input { position: absolute; opacity: 0; pointer-events: none; }
+  .option .key {
+    flex: none; width: 26px; height: 26px; border-radius: 8px;
+    display: grid; place-items: center;
+    background: #eaf0fb; color: #4a5f85; font-size: 12.5px; font-weight: 800;
+    transition: background .16s ease, color .16s ease;
+  }
+  .option .label { padding-top: 1px; word-break: break-word; }
+  .option.checked {
+    border-color: var(--primary); background: #eff5ff;
+    box-shadow: 0 6px 18px rgba(37, 99, 235, .14);
+  }
+  .option.checked .key { background: var(--primary); color: #fff; }
+
+  .actions { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 26px; }
+  button {
+    font: inherit; font-weight: 700; cursor: pointer;
+    border-radius: 13px; border: 0; padding: 12px 22px; font-size: 15px;
+    transition: transform .12s ease, box-shadow .16s ease, background .16s ease, opacity .16s ease;
+  }
+  button:active:not(:disabled) { transform: translateY(1px); }
+  button:disabled { opacity: .55; cursor: not-allowed; }
+  .btn-primary {
+    color: #fff; background: linear-gradient(135deg, var(--primary), #4f46e5);
+    box-shadow: 0 10px 24px rgba(37, 99, 235, .32);
+    margin-left: auto; min-width: 148px;
+  }
+  .btn-primary:hover:not(:disabled) { box-shadow: 0 12px 28px rgba(37, 99, 235, .42); }
+  .btn-primary.submit { background: linear-gradient(135deg, #059669, #0891b2); box-shadow: 0 10px 24px rgba(5, 150, 105, .3); }
+  .btn-ghost { color: #36507a; background: #eef3fb; }
+  .btn-ghost:hover:not(:disabled) { background: #e3ecfa; }
+  .hide { display: none !important; }
+
+  .notice {
+    margin-top: 16px; padding: 11px 14px; border-radius: 12px;
+    font-size: 13.5px; line-height: 1.55;
+    background: #fff7ed; border: 1px solid #fed7aa; color: #9a3412;
+  }
+  .notice.info { background: #eff6ff; border-color: #bfdbfe; color: #1e40af; }
+  .notice.err { background: #fef2f2; border-color: #fecaca; color: #991b1b; }
+  .notice.hide { display: none; }
+
+  footer { text-align: center; color: #8ea5c9; font-size: 12px; padding-top: 18px; }
+
+  /* 结果覆盖层 */
+  .overlay {
+    position: fixed; inset: 0; z-index: 50;
+    display: none; place-items: center; padding: 20px;
+    background: rgba(5, 12, 28, .72);
+    backdrop-filter: blur(10px);
+    animation: fade .25s ease both;
+  }
+  .overlay.show { display: grid; }
+  @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+  .result {
+    width: min(460px, 100%); text-align: center;
+    background: #fff; border-radius: 26px; padding: 40px 30px 34px;
+    box-shadow: 0 34px 80px rgba(0, 0, 0, .45);
+    animation: pop .34s cubic-bezier(.2, .9, .3, 1.2) both;
+  }
+  @keyframes pop { from { opacity: 0; transform: translateY(14px) scale(.96); } to { opacity: 1; transform: none; } }
+  .result .trophy {
+    width: 74px; height: 74px; margin: 0 auto 18px; border-radius: 50%;
+    display: grid; place-items: center; font-size: 34px;
+    background: linear-gradient(135deg, #fef3c7, #fde68a);
+    box-shadow: 0 10px 26px rgba(245, 158, 11, .28);
+  }
+  .result .who { color: var(--muted); font-size: 14px; margin-bottom: 6px; }
+  .result .score-num {
+    font-size: clamp(46px, 11vw, 68px); font-weight: 800; line-height: 1.1;
+    background: linear-gradient(135deg, #2563eb, #0891b2);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+    font-variant-numeric: tabular-nums;
+  }
+  .result .score-line { font-size: 15px; color: #334867; font-weight: 700; margin-top: 4px; }
+  .result .end {
+    margin-top: 22px; padding-top: 20px; border-top: 1px dashed #dbe4f2;
+    font-size: 22px; font-weight: 800; letter-spacing: 4px; color: var(--ink);
+  }
+  .result .detail { margin-top: 12px; font-size: 13px; color: var(--muted); line-height: 1.7; }
+  .result .sub { margin-top: 8px; font-size: 12px; color: #93a2bb; }
+  .result .forced-title { font-size: 28px; font-weight: 800; color: var(--ink); letter-spacing: 2px; margin: 4px 0 10px; }
+  .result .forced-detail { font-size: 14.5px; color: #5a6c8a; line-height: 1.75; margin-bottom: 22px; }
+  .result .retest-hint {
+    margin-top: 16px; min-height: 18px; font-size: 13px; color: #b42318; line-height: 1.6;
+  }
+  .result .retest {
+    margin-top: 14px; width: 100%;
+    color: #fff; background: linear-gradient(135deg, #2563eb, #4f46e5);
+    box-shadow: 0 10px 24px rgba(37, 99, 235, .32);
+  }
+  .result .retest:disabled {
+    background: #e2e8f2; color: #93a2bb; box-shadow: none;
+  }
+  .left-time { font-variant-numeric: tabular-nums; font-weight: 700; color: #b45309; }
+  .left-time.near { color: #b42318; }
+  .attempts {
+    display: inline-block; margin: 16px 0 6px; padding: 7px 14px; border-radius: 999px;
+    background: #eef4ff; border: 1px solid #d7e3fb; color: #1e40af;
+    font-size: 13px; font-weight: 700;
+  }
+  .attempts.exhausted { background: #fef2f2; border-color: #fecaca; color: #991b1b; }
+  .attempts.hide { display: none; }
+  .last-score {
+    display: inline-block; margin: 4px 0 0; padding: 9px 16px; border-radius: 14px;
+    background: #ecfdf5; border: 1px solid #bbf7d0; color: #047857;
+    font-size: 14px; font-weight: 700;
+  }
+  .last-score b { font-size: 20px; }
+  .last-score.hide { display: none; }
+  .result .back {
+    margin-top: 10px; width: 100%;
+    color: #36507a; background: #eef3fb;
+  }
+  .result .back:hover { background: #e3ecfa; }
+
+  @media (max-width: 560px) {
+    body { padding: 16px 10px 32px; }
+    .card-top { padding: 14px 18px; }
+    .body { padding: 22px 18px 26px; min-height: 320px; }
+    .brand p { display: none; }
+    .btn-primary { width: 100%; margin-left: 0; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header>
+    <div class="brand">
+      <div class="logo" aria-hidden="true">信</div>
+      <div>
+        <h1>信息技术测试</h1>
+        <p>局域网在线答题客户端</p>
+      </div>
+    </div>
+    <div class="status" id="connStatus" role="status">
+      <span class="dot"></span><span id="connText">正在连接…</span>
+    </div>
+  </header>
+
+  <main class="card">
+    <div class="card-top">
+      <div class="meta">
+        <span>考生：<b id="nameText">未填写</b></span>
+        <span id="countText">共 - 题</span>
+        <span id="indexText">尚未开始</span>
+      </div>
+      <div>
+        <span class="timer" id="timerText" aria-label="用时">00:00</span>
+        <span class="left-time" id="leftText" aria-label="剩余时间" hidden>剩余 00:00</span>
+      </div>
+    </div>
+    <div class="progress"><i id="progressBar"></i></div>
+
+    <div class="body">
+      <!-- 欢迎 / 等待开始 -->
+      <section class="welcome" id="welcome">
+        <span class="badge">READY</span>
+        <h2>欢迎参加本次信息技术测试</h2>
+        <p>点击“开始答题”后，系统会询问你的姓名并下发第一道题目。</p>
+        <div class="attempts hide" id="attemptsText">本轮剩余可测试次数：不限</div>
+        <div class="last-score hide" id="lastScoreText">上一轮得分：<b id="lastScoreNum">0</b> 分</div>
+        <div class="rules">
+          <div class="rule"><b>单选题</b>每题只有一个正确答案，请谨慎选择。</div>
+          <div class="rule"><b>逐题作答</b>点击“下一题”后才会获取下一道题。</div>
+          <div class="rule"><b>一次提交</b>最后一题按钮变为“提交答案”，答案将一次性提交。</div>
+        </div>
+        <button class="btn-primary" id="startBtn" type="button" disabled>开始答题</button>
+        <div class="notice hide" id="welcomeNotice"></div>
+      </section>
+
+      <!-- 答题区 -->
+      <section class="quiz" id="quiz">
+        <div class="q-index" id="questionIndex">第 1 题</div>
+        <h2 class="q-text" id="questionText">正在获取题目…</h2>
+        <div class="options" id="options" role="radiogroup" aria-label="选项"></div>
+        <div class="actions">
+          <button class="btn-ghost" id="nameBtn" type="button">修改姓名</button>
+          <button class="btn-primary" id="nextBtn" type="button" disabled>下一题</button>
+        </div>
+        <div class="notice hide" id="quizNotice"></div>
+      </section>
+    </div>
+  </main>
+
+  <footer>请使用现代浏览器（Edge / Chrome / Firefox）打开本页面</footer>
+</div>
+
+<!-- 测试结束结果 -->
+<div class="overlay" id="resultOverlay" role="dialog" aria-modal="true" aria-labelledby="endTitle">
+  <div class="result">
+    <div class="trophy" aria-hidden="true">🏆</div>
+    <div class="who" id="resultName">考生</div>
+    <div class="score-num" id="scoreNum">0</div>
+    <div class="score-line" id="scoreLine">分数：0</div>
+    <div class="detail" id="resultDetail"></div>
+    <div class="end" id="endTitle">测试结束</div>
+    <button class="retest" id="retestBtn" type="button">重新测试</button>
+    <div class="retest-hint" id="retestHint"></div>
+    <button class="back" id="backBtn" type="button">返回主界面</button>
+    <div class="sub">感谢参与，本页面可关闭。</div>
+  </div>
+</div>
+
+<!-- 考试被停止 / 超时 强制结束提示 -->
+<div class="overlay" id="examOverlay" role="alertdialog" aria-modal="true" aria-labelledby="examTitle">
+  <div class="result">
+    <div class="trophy" aria-hidden="true" style="background: linear-gradient(135deg, #fee2e2, #fecaca); box-shadow: 0 10px 26px rgba(220, 38, 38, .22);">!</div>
+    <div class="forced-title" id="examTitle">考试已停止</div>
+    <div class="forced-detail" id="examDetail">本轮考试已停止，请等待老师重新开始。</div>
+    <button class="retest" id="examRetestBtn" type="button">重新测试</button>
+    <div class="retest-hint" id="examRetestHint"></div>
+    <button class="back" id="examAckBtn" type="button" style="margin-top: 12px;">返回主界面</button>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  // 由生成器注入：ws://<服务端IP>:<实际监听端口>
+  var WS_URL = __WS_URL__;
+
+  var els = {
+    connStatus: document.getElementById("connStatus"),
+    connText: document.getElementById("connText"),
+    nameText: document.getElementById("nameText"),
+    countText: document.getElementById("countText"),
+    indexText: document.getElementById("indexText"),
+    timerText: document.getElementById("timerText"),
+    leftText: document.getElementById("leftText"),
+    progressBar: document.getElementById("progressBar"),
+    welcome: document.getElementById("welcome"),
+    welcomeNotice: document.getElementById("welcomeNotice"),
+    startBtn: document.getElementById("startBtn"),
+    attemptsText: document.getElementById("attemptsText"),
+    lastScoreText: document.getElementById("lastScoreText"),
+    lastScoreNum: document.getElementById("lastScoreNum"),
+    quiz: document.getElementById("quiz"),
+    questionIndex: document.getElementById("questionIndex"),
+    questionText: document.getElementById("questionText"),
+    options: document.getElementById("options"),
+    nextBtn: document.getElementById("nextBtn"),
+    nameBtn: document.getElementById("nameBtn"),
+    quizNotice: document.getElementById("quizNotice"),
+    resultOverlay: document.getElementById("resultOverlay"),
+    resultName: document.getElementById("resultName"),
+    scoreNum: document.getElementById("scoreNum"),
+    scoreLine: document.getElementById("scoreLine"),
+    resultDetail: document.getElementById("resultDetail"),
+    retestBtn: document.getElementById("retestBtn"),
+    retestHint: document.getElementById("retestHint"),
+    backBtn: document.getElementById("backBtn"),
+    examOverlay: document.getElementById("examOverlay"),
+    examTitle: document.getElementById("examTitle"),
+    examDetail: document.getElementById("examDetail"),
+    examAckBtn: document.getElementById("examAckBtn"),
+    examRetestBtn: document.getElementById("examRetestBtn"),
+    examRetestHint: document.getElementById("examRetestHint")
+  };
+
+  var state = {
+    ws: null,
+    connected: false,
+    handshaken: false,
+    everHandshaken: false,
+    name: "",
+    deadlineAt: null,     // 剩余时间到期的本地时间戳；null 表示不限
+    serverName: "",       // 服务端已知的姓名（同一 IP 同一场考试内免重复输入）
+    total: 0,
+    currentIndex: 0,
+    currentQuestion: null,
+    answers: [],          // [{id, answer}] 按题目顺序
+    selected: "",         // 当前题选项文本
+    started: false,
+    finished: false,
+    waiting: false,       // 等待服务端响应（防重复点击）
+    timerId: null,
+    startedAt: 0,
+    elapsedMs: 0,
+    // 服务端下发的限制信息
+    maxAttempts: 0,          // 0 表示不限
+    usedAttempts: 0,         // 本 IP 在本轮已开始的测试次数
+    remainingAttempts: null, // null 表示不限
+    maxMinutes: 0,           // 0 表示不限
+    remainingSeconds: null,  // null 表示不限
+    retesting: false,
+    lastScore: null,         // 上一轮得分，用于主界面展示
+    examEnded: false         // 老师已结束本轮考试（结束消息后的主界面状态）
+  };
+
+  // ---------- 小工具 ----------
+  function showNotice(el, text, kind) {
+    if (!text) { el.className = "notice hide"; el.textContent = ""; return; }
+    el.className = "notice" + (kind ? " " + kind : "");
+    el.textContent = text;
+  }
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+  function pad(n) { return (n < 10 ? "0" : "") + n; }
+  function formatTime(ms) {
+    var t = Math.max(0, Math.floor(ms / 1000));
+    return pad(Math.floor(t / 60)) + ":" + pad(t % 60);
+  }
+  function tickTimer() {
+    if (state.startedAt && !state.finished) {
+      state.elapsedMs = Date.now() - state.startedAt;
+      els.timerText.textContent = formatTime(state.elapsedMs);
+    }
+    renderLeftTime();
+  }
+
+  // ---------- 剩余时间 / 剩余次数 ----------
+  function renderLeftTime() {
+    if (state.deadlineAt == null || state.finished) {
+      els.leftText.hidden = true;
+      els.leftText.textContent = "";
+      return;
+    }
+    var left = Math.max(0, Math.ceil((state.deadlineAt - Date.now()) / 1000));
+    els.leftText.hidden = false;
+    els.leftText.textContent = "剩余 " + formatTime(left * 1000);
+    els.leftText.className = "left-time" + (left <= 60 ? " near" : "");
+  }
+
+  function renderAttempts() {
+    if (state.examEnded) {
+      // 老师已结束本轮考试：主界面统一显示“考试已结束”，不再提示次数
+      els.attemptsText.hidden = false;
+      els.attemptsText.className = "attempts exhausted";
+      els.attemptsText.textContent = "考试已结束";
+      els.startBtn.disabled = true;
+      els.retestBtn.disabled = true;
+      els.examRetestBtn.disabled = true;
+      els.retestHint.textContent = "本轮考试已结束，请等待老师重新开始考试。";
+      els.examRetestHint.textContent = "本轮考试已结束，请等待老师重新开始考试。";
+      renderLastScore();
+      return;
+    }
+    if (state.maxAttempts > 0 && state.remainingAttempts != null) {
+      els.attemptsText.hidden = false;
+      els.attemptsText.className = "attempts" + (state.remainingAttempts <= 0 ? " exhausted" : "");
+      if (state.started && !state.finished && state.usedAttempts > 0) {
+        // 答题中只提示这是第几次测试，避免“次数已用完”让考生误以为不能继续作答
+        els.attemptsText.className = "attempts";
+        els.attemptsText.textContent = "本次为第 " + state.usedAttempts + " 次测试（本轮共 " + state.maxAttempts + " 次）";
+      } else if (state.remainingAttempts > 0) {
+        els.attemptsText.textContent = "本轮剩余可测试次数：" + state.remainingAttempts + " 次（共 " + state.maxAttempts + " 次）";
+      } else {
+        els.attemptsText.textContent = "本轮可测试次数已用完（上限 " + state.maxAttempts + " 次），请等待老师重新开始考试";
+      }
+    } else {
+      els.attemptsText.hidden = true;
+      els.attemptsText.textContent = "";
+      els.attemptsText.className = "attempts hide";
+    }
+    if (state.remainingAttempts != null) {
+      var none = state.remainingAttempts <= 0;
+      els.retestBtn.disabled = none || state.retesting;
+      els.examRetestBtn.disabled = none || state.retesting;
+      els.retestHint.textContent = none
+        ? "本轮测试次数已用完，无法重新测试。请等待老师重新开始考试。"
+        : "本轮还可重新测试 " + state.remainingAttempts + " 次。";
+      els.examRetestHint.textContent = none
+        ? "本轮测试次数已用完，无法重新测试。请等待老师重新开始考试。"
+        : "本轮还可重新测试 " + state.remainingAttempts + " 次。";
+      // 次数用完：把“开始答题”也置灰，避免点了却既不进题、服务端又开始计时
+      if (none && !state.started) {
+        els.startBtn.disabled = true;
+      } else if (!state.started) {
+        els.startBtn.disabled = !state.connected || state.waiting;
+      }
+    } else {
+      els.retestBtn.disabled = state.retesting;
+      els.examRetestBtn.disabled = state.retesting;
+      els.retestHint.textContent = "重新测试不限制次数。";
+      els.examRetestHint.textContent = "重新测试不限制次数。";
+    }
+    renderLastScore();
+  }
+
+  function renderLastScore() {
+    if (state.lastScore == null) {
+      els.lastScoreText.hidden = true;
+      els.lastScoreText.className = "last-score hide";
+      els.lastScoreNum.textContent = "0";
+      return;
+    }
+    els.lastScoreText.hidden = false;
+    els.lastScoreText.className = "last-score";
+    els.lastScoreNum.textContent = String(state.lastScore);
+  }
+
+  function applyLimits(msg) {
+    if (!msg) return;
+    if (typeof msg.max_attempts === "number") state.maxAttempts = msg.max_attempts;
+    if (typeof msg.used_attempts === "number") state.usedAttempts = msg.used_attempts;
+    if (msg.remaining_attempts === null) {
+      state.remainingAttempts = null;
+    } else if (typeof msg.remaining_attempts === "number") {
+      state.remainingAttempts = msg.remaining_attempts;
+    }
+    if (typeof msg.max_exam_minutes === "number") state.maxMinutes = msg.max_exam_minutes;
+    if (msg.remaining_seconds === null) {
+      state.deadlineAt = null;
+    } else if (typeof msg.remaining_seconds === "number") {
+      // 以服务端剩余秒数为准，避免本地时钟误差越拉越大
+      state.deadlineAt = Date.now() + msg.remaining_seconds * 1000;
+    }
+    renderLeftTime();
+    renderAttempts();
+  }
+  function startTimer() {
+    if (state.startedAt) return;
+    state.startedAt = Date.now();
+    state.elapsedMs = 0;
+    els.timerText.textContent = "00:00";
+    renderLeftTime();
+    renderAttempts();
+    state.timerId = window.setInterval(tickTimer, 250);
+  }
+  function stopTimer() {
+    if (state.timerId) { window.clearInterval(state.timerId); state.timerId = null; }
+  }
+  function setWaiting(v) {
+    state.waiting = v;
+    var exhausted = state.remainingAttempts != null && state.remainingAttempts <= 0;
+    els.startBtn.disabled = v || !state.connected || state.started || exhausted;
+    els.nextBtn.disabled = v || !state.connected;
+  }
+  function setConn(kind, text) {
+    els.connStatus.className = "status" + (kind ? " " + kind : "");
+    els.connText.textContent = text;
+  }
+
+  // ---------- WebSocket ----------
+  function send(obj) {
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      showNotice(state.started ? els.quizNotice : els.welcomeNotice, "连接已断开，正在尝试重连…", "err");
+      connect();
+      return false;
+    }
+    state.ws.send(JSON.stringify(obj));
+    return true;
+  }
+
+  var reconnectTimer = null;
+  function scheduleReconnect() {
+    if (reconnectTimer) return;
+    reconnectTimer = window.setTimeout(function () {
+      reconnectTimer = null;
+      connect();
+    }, 2000);
+  }
+
+  function connect() {
+    if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) return;
+    setConn("", "正在连接…");
+    var ws;
+    try {
+      ws = new WebSocket(WS_URL);
+    } catch (e) {
+      setConn("offline", "连接失败");
+      scheduleReconnect();
+      return;
+    }
+    state.ws = ws;
+    ws.onopen = function () {
+      if (state.ws !== ws) return;
+      state.connected = true;
+      setConn("", "已连接，等待握手…");
+      ws.send(JSON.stringify({ type: "hello" }));
+    };
+    ws.onmessage = function (ev) {
+      if (state.ws !== ws) return;
+      var msg;
+      try { msg = JSON.parse(ev.data); } catch (e) { return; }
+      handleMessage(msg);
+    };
+    ws.onclose = function () {
+      if (state.ws !== ws) return;
+      state.connected = false;
+      state.handshaken = false;
+      setWaiting(false);
+      setConn("offline", "连接已断开");
+      if (!state.finished) {
+        showNotice(state.started ? els.quizNotice : els.welcomeNotice, "与服务端的连接已断开，正在尝试重连…", "err");
+        scheduleReconnect();
+      }
+    };
+    ws.onerror = function () { /* onclose 会继续处理 */ };
+  }
+
+  function handleMessage(msg) {
+    switch (msg.type) {
+      case "handshake":
+        state.handshaken = true;
+        state.clientIp = msg.client_ip || "";
+        setConn("online", "已连接服务端");
+        setWaiting(false);
+        // 同一 IP 本场考试已填过姓名：直接沿用，不再重复询问
+        if (msg.name) {
+          state.serverName = msg.name;
+          state.name = msg.name;
+          els.nameText.textContent = msg.name;
+        }
+        applyLimits(msg);
+        // 次数用完时“开始答题”保持置灰（applyLimits 会处理）
+        els.startBtn.disabled = state.started || (state.remainingAttempts != null && state.remainingAttempts <= 0);
+        if (!state.everHandshaken) {
+          state.everHandshaken = true;
+          window.alert("成功连接至服务端");
+        }
+        // 若重连前已开始答题，刷新姓名
+        if (state.started && state.name) {
+          send({ type: "set_name", name: state.name });
+        }
+        break;
+
+      case "question_count":
+        state.total = Number(msg.total) || 0;
+        els.countText.textContent = "共 " + state.total + " 题";
+        state.waiting = false;
+        applyLimits(msg);
+        if (state.started && !state.finished && state.currentIndex === 0) {
+          requestQuestion(1);
+        }
+        break;
+
+      case "question":
+        state.waiting = false;
+        showQuestion(msg);
+        applyLimits(msg);
+        els.nextBtn.disabled = false;
+        break;
+
+      case "name_ack":
+        state.name = msg.name || state.name;
+        state.serverName = state.name;
+        els.nameText.textContent = state.name || "未填写";
+        applyLimits(msg);
+        break;
+
+      case "result":
+        showResult(msg);
+        applyLimits(msg);
+        break;
+
+      case "retest_ack":
+        state.retesting = false;
+        state.total = Number(msg.total) || state.total;
+        if (msg.name) {
+          state.name = msg.name;
+          state.serverName = msg.name;
+          els.nameText.textContent = msg.name;
+        }
+        els.countText.textContent = "共 " + state.total + " 题";
+        applyLimits(msg);
+        // 重测已获服务端许可：直接进入答题，姓名沿用
+        afterRetestStart();
+        break;
+
+      case "limits":
+        applyLimits(msg);
+        break;
+
+      case "exam_started":
+        // 老师开始了新一轮：次数已重新计数，界面回到欢迎页可再次“开始答题”
+        state.retesting = false;
+        state.examEnded = false;
+        if (msg.name) {
+          state.serverName = msg.name;
+          state.name = msg.name;
+          els.nameText.textContent = msg.name;
+        }
+        applyLimits(msg);
+        if (!state.started) {
+          resetToWelcome("老师已开始新一轮考试，可以点击“开始答题”参加了。");
+          showNotice(els.welcomeNotice, "老师已开始新一轮考试，可以点击“开始答题”参加了。", "info");
+        }
+        break;
+
+      case "exam_stopped":
+        // 服务端主动推送：无需等下一次请求，立即提示“考试已停止”
+        state.waiting = false;
+        state.examEnded = true;
+        applyLimits(msg);
+        if (!state.finished) {
+          forceEnd("考试已停止", "老师已停止本轮考试，当前无法继续作答。请等待老师重新开始考试。");
+        } else {
+          // 已交卷/已超时的考生：不打断结果页，只把状态同步为“考试已结束”
+          renderAttempts();
+        }
+        break;
+
+      case "exam_timeout":
+        // 服务端主动推送：超过本场最长测试时间，强制交卷结束
+        state.waiting = false;
+        // 记录本轮成绩（超时自动结算为 0 分时也记录），主界面可展示
+        state.lastScore = 0;
+        applyLimits(msg);
+        forceEnd("考试时间已到", "本场考试已超过最长测试时间，系统已自动结束作答。若本轮还有剩余次数，可直接点击“重新测试”。");
+        break;
+
+      case "error":
+        state.waiting = false;
+        handleError(msg.message || "请求失败", msg.code || "");
+        break;
+
+      default:
+        break;
+    }
+  }
+
+  function forceEnd(title, detail) {
+    stopTimer();
+    state.finished = true;
+    state.started = false;
+    state.currentIndex = 0;
+    state.total = 0;
+    state.currentQuestion = null;
+    state.answers = [];
+    state.selected = "";
+    state.startedAt = 0;
+    state.elapsedMs = 0;
+    state.waiting = false;
+    els.startBtn.disabled = true;
+    els.nextBtn.disabled = true;
+    els.examTitle.textContent = title;
+    els.examDetail.textContent = detail;
+    els.examOverlay.classList.add("show");
+    renderAttempts();
+  }
+
+  function handleError(message, code) {
+    var target = state.started ? els.quizNotice : els.welcomeNotice;
+    // 已被服务端强制结束（停止考试/超时）：忽略随后到达的旧请求错误，避免覆盖强制结束提示
+    if (els.examOverlay.classList.contains("show")) return;
+    if (code === "retest_limit") {
+      // 同一 IP 的重测次数已达上限：回到欢迎页并显示明确原因，不进入答题
+      state.remainingAttempts = 0;
+      state.retesting = false;
+      els.resultOverlay.classList.remove("show");
+      resetToWelcome(message);
+      showNotice(els.welcomeNotice, message, "err");
+      return;
+    }
+    if (message === "考试时间已到") {
+      if (!els.examOverlay.classList.contains("show")) {
+        forceEnd("考试时间已到", "本场考试已超过最长测试时间，系统已自动结束作答，请等待老师重新开始考试。");
+      }
+      return;
+    }
+    if (message === "考试未开始") {
+      // 回到未开始状态，等待老师点击“开始考试”
+      showNotice(target, "考试未开始，请等待老师开始考试后重试。", "");
+      if (!state.started) {
+        els.startBtn.disabled = state.remainingAttempts != null && state.remainingAttempts <= 0;
+      } else {
+        // 已点开始但考试被结束或尚未开始：停止计时并回到欢迎页
+        resetToWelcome(message);
+      }
+      return;
+    }
+    showNotice(target, message, "err");
+    if (!state.started) {
+      els.startBtn.disabled = state.remainingAttempts != null && state.remainingAttempts <= 0;
+    }
+  }
+
+  function resetToWelcome(message) {
+    stopTimer();
+    state.started = false;
+    state.finished = false;
+    state.waiting = false;
+    state.deadlineAt = null;
+    state.currentIndex = 0;
+    state.total = 0;
+    state.currentQuestion = null;
+    state.answers = [];
+    state.selected = "";
+    state.startedAt = 0;
+    state.elapsedMs = 0;
+    els.timerText.textContent = "00:00";
+    els.quiz.classList.remove("show");
+    els.welcome.style.display = "";
+    els.countText.textContent = "共 - 题";
+    els.indexText.textContent = "尚未开始";
+    els.progressBar.style.width = "0%";
+    els.nextBtn.textContent = "下一题";
+    els.nextBtn.className = "btn-primary";
+    els.startBtn.disabled = !state.connected || state.waiting;
+    showNotice(els.welcomeNotice, message === "考试未开始" ? "考试未开始，请等待老师开始考试后重试。" : message, "");
+  }
+
+  // ---------- 答题交互 ----------
+  function askName() {
+    var input = window.prompt("你的名字是？", state.name || state.serverName || "");
+    if (input === null) return null; // 用户取消
+    var name = String(input).trim().slice(0, 60);
+    if (!name) name = "匿名同学";
+    return name;
+  }
+
+  function startAnswering(name) {
+    state.name = name;
+    els.nameText.textContent = name;
+
+    els.resultOverlay.classList.remove("show");
+    els.examOverlay.classList.remove("show");
+    els.retestHint.textContent = "";
+    state.retesting = false;
+    state.started = true;
+    state.finished = false;
+    state.total = 0;
+    state.currentIndex = 0;
+    state.currentQuestion = null;
+    state.answers = [];
+    state.selected = "";
+    // 从点击“开始答题”的这一刻开始计时（不是收到第一题时）
+    stopTimer();
+    state.startedAt = Date.now();
+    state.elapsedMs = 0;
+    els.timerText.textContent = "00:00";
+    state.timerId = window.setInterval(tickTimer, 250);
+    els.startBtn.disabled = true;
+    showNotice(els.welcomeNotice, "", "");
+    showNotice(els.quizNotice, "", "");
+    els.countText.textContent = "共 - 题";
+    els.indexText.textContent = "正在获取题目…";
+    els.progressBar.style.width = "0%";
+    els.quiz.classList.remove("show");
+    els.quiz.querySelectorAll(".option").forEach(function (n) { n.remove(); });
+
+    state.waiting = true;
+    // new_attempt：告诉服务端这是新的一轮，清掉上一轮（交卷/超时）的结束状态，便于重新测试
+    send({ type: "set_name", name: name, new_attempt: true });
+    send({ type: "get_count" });
+    renderLeftTime();
+  }
+
+  function beginExam() {
+    if (!state.connected) {
+      showNotice(els.welcomeNotice, "尚未连接到服务端，请稍候重试。", "err");
+      return;
+    }
+    // 本轮次数已用完（且上一次确实被服务端拒绝过）：不再发起请求，避免服务端替空会话计时
+    if (state.remainingAttempts != null && state.remainingAttempts <= 0) {
+      showNotice(els.welcomeNotice, "本轮测试次数已用完，请等待老师重新开始考试后再试。", "err");
+      renderAttempts();
+      return;
+    }
+    // 同一 IP 在本场考试中已填过姓名：直接开始，不重复询问
+    var name = state.serverName || state.name;
+    if (!name) {
+      name = askName();
+      if (name === null) return; // 用户取消
+    }
+    startAnswering(name);
+  }
+
+  function afterRetestStart() {
+    if (state.name) {
+      startAnswering(state.name);
+      return;
+    }
+    var name = askName();
+    if (name === null) {
+      resetToWelcome("已取消重新测试。");
+      return;
+    }
+    startAnswering(name);
+  }
+
+  function requestQuestion(index) {
+    if (state.waiting) return;
+    state.waiting = true;
+    els.nextBtn.disabled = true;
+    showNotice(els.quizNotice, "", "");
+    send({ type: "get_question", index: index });
+  }
+
+  function showQuestion(msg) {
+    var q = msg.question || {};
+    state.currentIndex = Number(msg.index) || 0;
+    state.total = Number(msg.total) || state.total;
+    state.currentQuestion = q;
+    state.selected = "";
+    startTimer();
+
+    els.welcome.style.display = "none";
+    els.quiz.classList.add("show");
+    els.countText.textContent = "共 " + state.total + " 题";
+    els.indexText.textContent = "第 " + state.currentIndex + " / " + state.total + " 题";
+    els.questionIndex.textContent = "第 " + state.currentIndex + " 题 · 单选题";
+    els.questionText.textContent = q.question || "";
+    els.progressBar.style.width = (state.total ? (state.currentIndex / state.total * 100) : 0) + "%";
+
+    els.options.innerHTML = "";
+    var options = Array.isArray(q.options) ? q.options : [];
+    options.forEach(function (opt, i) {
+      var label = document.createElement("label");
+      label.className = "option";
+      label.innerHTML =
+        '<input type="radio" name="qoption" value="' + escapeHtml(opt) + '">' +
+        '<span class="key">' + String.fromCharCode(65 + i) + '</span>' +
+        '<span class="label">' + escapeHtml(opt) + '</span>';
+      label.addEventListener("click", function (ev) {
+        ev.preventDefault();
+        selectOption(opt);
+      });
+      els.options.appendChild(label);
+    });
+
+    var isLast = state.currentIndex >= state.total;
+    els.nextBtn.textContent = isLast ? "提交答案" : "下一题";
+    els.nextBtn.className = "btn-primary" + (isLast ? " submit" : "");
+    els.nextBtn.disabled = false;
+
+    if (isLast && state.total === 1 && state.finished === false) {
+      // 单题考试直接显示“提交答案”
+      els.nextBtn.textContent = "提交答案";
+    }
+  }
+
+  function selectOption(opt) {
+    state.selected = opt;
+    var labels = els.options.querySelectorAll(".option");
+    labels.forEach(function (label) {
+      var input = label.querySelector("input");
+      var on = input && input.value === opt;
+      label.classList.toggle("checked", on);
+      if (input) input.checked = on;
+    });
+    showNotice(els.quizNotice, "", "");
+  }
+
+  function saveCurrentAnswer() {
+    if (!state.currentQuestion) return false;
+    var item = { id: state.currentQuestion.id, answer: state.selected };
+    var existed = false;
+    for (var i = 0; i < state.answers.length; i++) {
+      if (state.answers[i].id === item.id) { state.answers[i] = item; existed = true; break; }
+    }
+    if (!existed) state.answers.push(item);
+    return true;
+  }
+
+  function nextOrSubmit() {
+    if (state.waiting || state.finished) return;
+    if (!state.selected) {
+      showNotice(els.quizNotice, "请先选择一个答案再继续。", "");
+      return;
+    }
+    saveCurrentAnswer();
+
+    if (state.currentIndex >= state.total) {
+      submitAll();
+    } else {
+      showNotice(els.quizNotice, "", "");
+      requestQuestion(state.currentIndex + 1);
+    }
+  }
+
+  function submitAll() {
+    state.waiting = true;
+    els.nextBtn.disabled = true;
+    tickTimer();
+    var answers = state.answers.slice();
+    var elapsedMs = state.elapsedMs;
+    var payload = {
+      type: "submit",
+      name: state.name,
+      ip: state.clientIp || "",
+      elapsed_ms: elapsedMs,
+      elapsed_seconds: Number((elapsedMs / 1000).toFixed(1)),
+      submitted_at: new Date().toISOString(),
+      answers: answers
+    };
+    if (!send(payload)) {
+      state.waiting = false;
+      els.nextBtn.disabled = false;
+    }
+  }
+
+  function showResult(msg) {
+    state.finished = true;
+    state.waiting = false;
+    stopTimer();
+    state.deadlineAt = null;
+    var score = msg.score != null ? msg.score : 0;
+    state.lastScore = score;
+    renderLeftTime();
+    els.scoreNum.textContent = String(score);
+    els.scoreLine.textContent = "分数：" + score;
+    els.resultName.textContent = "考生：" + (msg.name || state.name || "匿名同学");
+    els.resultDetail.textContent =
+      "答对 " + (msg.correct != null ? msg.correct : "-") + " / " +
+      (msg.total != null ? msg.total : state.total) + " 题 · 每题 " +
+      (msg.points_per_question != null ? msg.points_per_question : "-") + " 分 · 用时 " +
+      formatTime(Number(msg.elapsed_ms) || state.elapsedMs);
+    els.resultOverlay.classList.add("show");
+    setConn("online", "测试已结束");
+    renderAttempts();
+  }
+
+  // 关闭结果层，回到主界面（主界面显示上一轮分数与当前次数/结束状态）
+  function backToWelcome(message) {
+    els.resultOverlay.classList.remove("show");
+    els.examOverlay.classList.remove("show");
+    resetToWelcome(message || "");
+  }
+
+  // ---------- 事件绑定 ----------
+  els.startBtn.addEventListener("click", beginExam);
+  els.nextBtn.addEventListener("click", nextOrSubmit);
+  els.retestBtn.addEventListener("click", function () {
+    requestRetest(els.retestHint);
+  });
+  els.examRetestBtn.addEventListener("click", function () {
+    requestRetest(els.examRetestHint);
+  });
+  els.backBtn.addEventListener("click", function () {
+    backToWelcome("");
+  });
+  els.examAckBtn.addEventListener("click", function () {
+    backToWelcome("");
+  });
+
+  function requestRetest(hintEl) {
+    if (state.retesting) return;
+    if (state.remainingAttempts != null && state.remainingAttempts <= 0) {
+      hintEl.textContent = "本轮测试次数已用完，无法重新测试。请等待老师重新开始考试。";
+      return;
+    }
+    state.retesting = true;
+    els.retestBtn.disabled = true;
+    els.examRetestBtn.disabled = true;
+    hintEl.textContent = "正在向服务端申请重新测试…";
+    if (!send({ type: "retest" })) {
+      state.retesting = false;
+      hintEl.textContent = "连接已断开，无法重新测试，请稍候重试。";
+      renderAttempts();
+    }
+  }
+  els.nameBtn.addEventListener("click", function () {
+    var name = askName();
+    if (name === null) return;
+    state.name = name;
+    state.serverName = name;
+    els.nameText.textContent = name;
+    send({ type: "set_name", name: name });
+  });
+
+  // ---------- 启动 ----------
+  connect();
+})();
+</script>
+</body>
+</html>

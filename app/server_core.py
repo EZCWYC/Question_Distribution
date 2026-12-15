@@ -1,0 +1,610 @@
+"""考试服务核心逻辑：与 Qt 解耦，便于单元测试与复用。
+
+ExamService 只处理 JSON 消息与会话状态，不直接接触网络。
+Qt 层调用 handle()/client_connected()/client_disconnected()/check_timeouts()，
+再把返回的消息列表发送给对应客户端。
+"""
+from __future__ import annotations
+
+import time
+import random
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from .questions import public_question
+
+NOT_STARTED = "考试未开始"
+TIME_UP = "考试时间已到"
+EXAM_STOPPED = "考试已停止"
+
+
+@dataclass
+class ClientSession:
+    client_id: str
+    ip: str
+    name: str = ""
+    connected: bool = True
+    finished: bool = False
+    current_index: int = 0
+    correct: int = 0
+    score: int = 0
+    answered: int = 0
+    started_at: float | None = None
+    submitted_at: float | None = None
+    elapsed_ms: int = 0
+    attempt_counted: bool = False   # 本轮是否已计入该 IP 的测试次数
+    timed_out: bool = False         # 是否因超时被强制结束
+    rejected: bool = False          # 是否因为超过该 IP 的重测次数而被拒绝
+    order: list[int] = field(default_factory=list)  # 该考生本轮题目顺序（state.questions 下标）
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "client_id": self.client_id,
+            "ip": self.ip,
+            "name": self.name,
+            "connected": self.connected,
+            "finished": self.finished,
+            "current_index": self.current_index,
+            "correct": self.correct,
+            "score": self.score,
+            "answered": self.answered,
+            "started_at": self.started_at,
+            "submitted_at": self.submitted_at,
+            "elapsed_ms": self.elapsed_ms,
+            "attempt_counted": self.attempt_counted,
+            "timed_out": self.timed_out,
+            "rejected": self.rejected,
+        }
+
+
+@dataclass
+class ExamState:
+    """当前考试配置（由 UI 在开始考试/切换文件时写入）。"""
+
+    questions: list[dict[str, Any]] = field(default_factory=list)
+    points_per_question: int = 1
+    running: bool = False
+    started_at: float | None = None
+    name: str = ""
+    max_attempts_per_ip: int = 0   # 同一 IP 每轮最多可开始的测试次数，0 表示不限
+    max_exam_minutes: int = 0      # 单次考试最长分钟数，0 表示不限
+    shuffle_questions: bool = False  # 是否给每位考生打乱出题顺序
+
+    @property
+    def total(self) -> int:
+        return len(self.questions)
+
+    def index_of(self, qid: Any) -> int:
+        """题目 id 在列表中的下标；不存在时返回 -1。"""
+        try:
+            return next(i for i, q in enumerate(self.questions) if q["id"] == qid)
+        except StopIteration:
+            return -1
+
+
+class ExamService:
+    """一场考试的服务端状态机。
+
+    所有方法都在调用线程（Qt 主线程）执行，不自行加锁。
+    """
+
+    def __init__(
+        self,
+        questions: list[dict[str, Any]] | None = None,
+        points_per_question: int = 1,
+        on_sessions_changed: Callable[[], None] | None = None,
+    ) -> None:
+        self.state = ExamState(
+            questions=list(questions or []),
+            points_per_question=points_per_question,
+        )
+        self.sessions: dict[str, ClientSession] = {}
+        self._on_sessions_changed = on_sessions_changed
+        # 本轮考试各 IP 已开始的测试次数；start_exam() 开启新一轮时清空
+        self.ip_attempts: dict[str, int] = {}
+        # 本轮考试各 IP 最后一次填写的姓名：同一场考试不再重复输入姓名
+        self.ip_names: dict[str, str] = {}
+
+    # ---------- 状态变更（UI 调用） ----------
+
+    def _changed(self) -> None:
+        if self._on_sessions_changed is not None:
+            self._on_sessions_changed()
+
+    def set_questions(self, questions: list[dict[str, Any]]) -> None:
+        self.state.questions = list(questions)
+
+    def set_points(self, points: int) -> None:
+        self.state.points_per_question = max(1, int(points))
+
+    def set_limits(
+        self,
+        max_attempts_per_ip: int | None = None,
+        max_exam_minutes: int | None = None,
+        shuffle_questions: bool | None = None,
+    ) -> None:
+        """更新限制配置；0 表示不限。"""
+        if max_attempts_per_ip is not None:
+            self.state.max_attempts_per_ip = max(0, int(max_attempts_per_ip))
+        if max_exam_minutes is not None:
+            self.state.max_exam_minutes = max(0, int(max_exam_minutes))
+        if shuffle_questions is not None:
+            self.state.shuffle_questions = bool(shuffle_questions)
+
+    def start_exam(self, questions: list[dict[str, Any]], points_per_question: int) -> None:
+        """开始一场新考试：清空上一轮成绩与进度，状态置为进行中。"""
+        self.state.questions = list(questions)
+        self.state.points_per_question = max(1, int(points_per_question))
+        self.state.running = True
+        self.state.started_at = time.time()
+        self.ip_attempts.clear()
+        self.ip_names.clear()
+        for s in self.sessions.values():
+            s.name = ""
+            s.finished = False
+            s.current_index = 0
+            s.correct = 0
+            s.score = 0
+            s.answered = 0
+            s.started_at = None
+            s.submitted_at = None
+            s.elapsed_ms = 0
+            s.attempt_counted = False
+            s.timed_out = False
+            s.rejected = False
+            s.order = []
+        self._changed()
+
+    def stop_exam(self) -> list[tuple[str, dict[str, Any]]]:
+        """结束考试：停止下发题目，并返回要主动推送给所有已连接客户端的通知。"""
+        self.state.running = False
+        self._changed()
+        now = time.time()
+        out: list[tuple[str, dict[str, Any]]] = []
+        for s in self.sessions.values():
+            if not s.connected:
+                continue
+            payload: dict[str, Any] = {"type": "exam_stopped", "message": EXAM_STOPPED}
+            # 带上最新限制/状态：客户端无需再请求即可把主界面切成“考试已结束”
+            payload.update(self._limits_payload(s, now))
+            out.append((s.client_id, payload))
+        return out
+
+    def exam_started_notifications(self, now: float | None = None) -> list[tuple[str, dict[str, Any]]]:
+        """新一轮开始：通知所有在线客户端重置界面（次数已重新计数，可再次开始）。"""
+        now = time.time() if now is None else float(now)
+        out: list[tuple[str, dict[str, Any]]] = []
+        for s in self.sessions.values():
+            if not s.connected:
+                continue
+            payload: dict[str, Any] = {"type": "exam_started", "message": "考试已开始", "name": s.name}
+            payload.update(self._limits_payload(s, now))
+            out.append((s.client_id, payload))
+        return out
+
+    # ---------- 连接生命周期 ----------
+
+    def client_connected(self, client_id: str, ip: str) -> None:
+        # 同一 IP 在同一场考试内已经填过姓名，新连接直接沿用，避免重复输入
+        session = ClientSession(client_id=client_id, ip=ip, name=self.ip_names.get(ip, ""))
+        # 同一 IP 的旧连接已断开（刷新页面/断线重连）：仅当旧会话仍在答题时继承进度，
+        # 已交卷/超时的旧会话不再继承，否则新连接会白拿到别人的开始时刻继续计时。
+        prev: ClientSession | None = None
+        for other in self.sessions.values():
+            if (
+                other.ip == ip
+                and other.client_id != client_id
+                and not other.connected
+                and not other.finished
+            ):
+                prev = other
+        if prev is not None and self.state.running:
+            session.name = session.name or prev.name
+            session.attempt_counted = prev.attempt_counted
+            session.started_at = prev.started_at
+            session.current_index = prev.current_index
+            session.correct = prev.correct
+            session.score = prev.score
+            session.answered = prev.answered
+            session.finished = prev.finished
+            session.timed_out = prev.timed_out
+            session.submitted_at = prev.submitted_at
+            session.elapsed_ms = prev.elapsed_ms
+        self.sessions[client_id] = session
+        self._changed()
+
+    def client_disconnected(self, client_id: str) -> None:
+        s = self.sessions.get(client_id)
+        if s is not None:
+            s.connected = False
+            self._changed()
+
+    # ---------- 限制与超时 ----------
+
+    def _expire_if_needed(self, s: ClientSession, now: float) -> dict[str, Any] | None:
+        """若会话已超过本轮最长测试时间，强制标记为已结束并返回超时载荷。"""
+        if not self.state.running or s.finished or s.rejected or s.started_at is None:
+            return None
+        limit = self.state.max_exam_minutes
+        if limit <= 0:
+            return None
+        if now - s.started_at < limit * 60:
+            return None
+        s.finished = True
+        s.timed_out = True
+        s.answered = 0
+        s.correct = 0
+        s.score = 0
+        s.current_index = self.state.total
+        s.submitted_at = now
+        s.elapsed_ms = max(0, int((now - s.started_at) * 1000))
+        payload: dict[str, Any] = {"type": "exam_timeout", "message": TIME_UP, "elapsed_ms": s.elapsed_ms}
+        # 带上剩余次数等状态：客户端据此提示还能不能重测
+        payload.update(self._limits_payload(s, now))
+        return payload
+
+    def check_timeouts(self, now: float | None = None) -> list[tuple[str, dict[str, Any]]]:
+        """由定时器周期调用：把超时会话标记结束并返回要推送的通知列表。"""
+        now = time.time() if now is None else float(now)
+        out: list[tuple[str, dict[str, Any]]] = []
+        changed = False
+        for s in self.sessions.values():
+            payload = self._expire_if_needed(s, now)
+            if payload is not None:
+                changed = True
+                if s.connected:
+                    out.append((s.client_id, payload))
+        if changed:
+            self._changed()
+        return out
+
+    def _count_attempt(self, s: ClientSession, now: float) -> dict[str, Any] | None:
+        """客户端开始考试：检查 IP 重测次数并记录开始时刻。返回错误载荷或 None。"""
+        if s.attempt_counted:
+            return None
+        limit = self.state.max_attempts_per_ip
+        used = self.ip_attempts.get(s.ip, 0)
+        if limit > 0 and used >= limit:
+            s.rejected = True
+            # 被拒绝的会话不算一场测试：清掉开始时刻，服务端不再为它计时
+            s.attempt_counted = False
+            s.started_at = None
+            s.timed_out = False
+            s.elapsed_ms = 0
+            return self._retest_limit_error()
+        self.ip_attempts[s.ip] = used + 1
+        s.attempt_counted = True
+        s.rejected = False
+        s.started_at = now
+        s.timed_out = False
+        # 每次新开始一次测试都重新生成题目顺序（打乱模式下每人、每次都不一样）
+        self._new_order(s)
+        return None
+
+    # ---------- 次数与剩余时间 ----------
+
+    def remaining_attempts(self, ip: str) -> int | None:
+        """该 IP 在本场考试中还可开始的次数；None 表示不限制。"""
+        limit = self.state.max_attempts_per_ip
+        if limit <= 0:
+            return None
+        return max(0, limit - self.ip_attempts.get(ip, 0))
+
+    def _ensure_order(self, s: ClientSession) -> list[int]:
+        """该考生本轮的出题顺序（state.questions 的下标）；打乱时每个人各不相同。"""
+        total = self.state.total
+        if len(s.order) == total:
+            return s.order
+        if total <= 0:
+            s.order = []
+        elif self.state.shuffle_questions:
+            s.order = random.sample(range(total), total)
+        else:
+            s.order = list(range(total))
+        return s.order
+
+    def _new_order(self, s: ClientSession) -> None:
+        """每次开始新一轮作答时重新生成顺序（打乱模式下每次顺序都不同）。"""
+        s.order = []
+        self._ensure_order(s)
+
+    def remaining_seconds(self, s: ClientSession, now: float) -> int | None:
+        """该会话本场考试的剩余秒数；None 表示不限制或尚未开始。"""
+        limit = self.state.max_exam_minutes
+        # 未真正开始（被拒绝/已交卷/已超时）的会话没有剩余时间，避免服务端替它空转计时
+        if limit <= 0 or s.started_at is None or not s.attempt_counted:
+            return None
+        if s.finished or s.timed_out or s.rejected:
+            return None
+        remaining = s.started_at + limit * 60 - now
+        return max(0, int(remaining))
+
+    def _limits_payload(self, s: ClientSession, now: float) -> dict[str, Any]:
+        limit = self.state.max_attempts_per_ip
+        return {
+            "max_attempts": limit,
+            "used_attempts": self.ip_attempts.get(s.ip, 0),
+            "remaining_attempts": self.remaining_attempts(s.ip),
+            "max_exam_minutes": self.state.max_exam_minutes,
+            "remaining_seconds": self.remaining_seconds(s, now),
+            "timed_out": s.timed_out,
+            "finished": s.finished,
+            "running": self.state.running,
+        }
+
+    def _limits_message(self, s: ClientSession, now: float) -> dict[str, Any]:
+        payload = {"type": "limits"}
+        payload.update(self._limits_payload(s, now))
+        return payload
+
+    # ---------- 消息处理 ----------
+
+    def handle(
+        self,
+        client_id: str,
+        ip: str,
+        message: Any,
+        now: float | None = None,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """处理一条已解析的 JSON 消息，返回要发给客户端的 [(client_id, payload)]。"""
+        now = time.time() if now is None else float(now)
+        s = self.sessions.get(client_id)
+        if s is None:
+            s = ClientSession(client_id=client_id, ip=ip)
+            self.sessions[client_id] = s
+
+        if not isinstance(message, dict):
+            return [(client_id, self._error("消息格式错误：需要 JSON 对象"))]
+
+        mtype = message.get("type")
+        if not isinstance(mtype, str):
+            return [(client_id, self._error("消息缺少 type 字段"))]
+
+        if mtype == "hello":
+            payload: dict[str, Any] = {
+                "type": "handshake",
+                "message": "握手成功",
+                "client_ip": s.ip,
+                # 同一 IP 在本场考试内已填过姓名时直接下发，客户端无需再次询问
+                "name": s.name,
+            }
+            payload.update(self._limits_payload(s, now))
+            return [(client_id, payload)]
+
+        if mtype == "ping":
+            return [(client_id, {"type": "pong"})]
+
+        if mtype == "get_limits":
+            return [(client_id, self._limits_message(s, now))]
+
+        if mtype == "retest":
+            return [(client_id, self._retest(s, now))]
+
+        # 超时拦截：已超时会话的后续请求统一返回时间到；刚超时的会话立即标记并提示
+        if mtype in ("get_count", "get_question", "submit"):
+            if not self.state.running:
+                return [(client_id, self._error(NOT_STARTED))]
+            if s.rejected:
+                # 已被判定次数用完的会话：不再进入题目流程
+                return [(client_id, self._retest_limit_error())]
+            if s.timed_out:
+                return [(client_id, self._error(TIME_UP))]
+            expired = self._expire_if_needed(s, now)
+            if expired is not None:
+                self._changed()
+                return [(client_id, self._error(TIME_UP))]
+            # started_at 为 None 时由 _count_attempt 负责计数与设置开始时刻
+
+        if mtype == "get_count":
+            return [(client_id, self._get_count(s, now))]
+
+        if mtype == "get_question":
+            return [(client_id, self._question_reply(s, message, now))]
+
+        if mtype == "set_name":
+            return [(client_id, self._set_name(s, message, now))]
+
+        if mtype == "submit":
+            return [(client_id, self._submit(s, message, now))]
+
+        return [(client_id, self._error(f"未知请求类型：{mtype}"))]
+
+    # ---------- 各请求实现 ----------
+
+    @staticmethod
+    def _error(msg: str, code: str = "") -> dict[str, Any]:
+        payload: dict[str, Any] = {"type": "error", "message": msg}
+        if code:
+            payload["code"] = code
+        return payload
+
+    def _retest_limit_error(self) -> dict[str, Any]:
+        limit = self.state.max_attempts_per_ip
+        return self._error(
+            f"该 IP 已达到重测次数上限（最多 {limit} 次），本轮考试不能再次开始。",
+            "retest_limit",
+        )
+
+    def _set_name(self, s: ClientSession, message: dict[str, Any], now: float) -> dict[str, Any]:
+        raw = message.get("name")
+        name = raw.strip() if isinstance(raw, str) else ""
+        if not name:
+            return self._error("姓名不能为空")
+        s.name = name[:60]
+        # 记录本场考试该 IP 的姓名：同一场考试内不再重复询问
+        self.ip_names[s.ip] = s.name
+        # 客户端点击“开始答题/重新测试”表示要开始新的一轮：先清掉上一轮（含超时自动结算）的结束状态，
+        # 否则超时/交卷过的会话会被当成已结束而永远无法再次测试。
+        if message.get("new_attempt") and self.state.running and (s.finished or s.timed_out):
+            remaining = self.remaining_attempts(s.ip)
+            if remaining is not None and remaining <= 0:
+                # 次数已用完：保留上一轮成绩，直接返回上限错误
+                s.rejected = True
+                self._changed()
+                return self._retest_limit_error()
+            self._reset_round(s)
+        if self.state.running and not s.finished:
+            expired = self._expire_if_needed(s, now)
+            if expired is not None:
+                self._changed()
+                return self._error(TIME_UP)
+            # beginExam 先发 set_name：从这里开始计入测试次数并开始计时
+            err = self._count_attempt(s, now)
+            if err is not None:
+                self._changed()
+                return err
+        self._changed()
+        payload: dict[str, Any] = {"type": "name_ack", "name": s.name}
+        payload.update(self._limits_payload(s, now))
+        return payload
+
+    @staticmethod
+    def _reset_round(s: ClientSession) -> None:
+        """清空该会话一轮的作答结果与计时，使其可以重新开始。"""
+        s.finished = False
+        s.timed_out = False
+        s.rejected = False
+        s.current_index = 0
+        s.correct = 0
+        s.score = 0
+        s.answered = 0
+        s.submitted_at = None
+        s.elapsed_ms = 0
+        s.attempt_counted = False
+        s.started_at = None
+        s.order = []
+
+    def _retest(self, s: ClientSession, now: float) -> dict[str, Any]:
+        """同一连接重新测试：清空本轮作答状态，并重新计入一次测试次数。"""
+        if not self.state.running:
+            return self._error(NOT_STARTED)
+        # 重测视为一次新的测试：清空进度（含超时/交卷的结束状态）后重新计数
+        self._reset_round(s)
+        err = self._count_attempt(s, now)
+        if err is not None:
+            self._changed()
+            return err
+        self._changed()
+        payload: dict[str, Any] = {
+            "type": "retest_ack",
+            "name": s.name,
+            "total": self.state.total,
+        }
+        payload.update(self._limits_payload(s, now))
+        return payload
+
+    def _get_count(self, s: ClientSession, now: float) -> dict[str, Any]:
+        if not s.finished:
+            err = self._count_attempt(s, now)
+            if err is not None:
+                return err
+        payload: dict[str, Any] = {
+            "type": "question_count",
+            "total": self.state.total,
+        }
+        payload.update(self._limits_payload(s, now))
+        return payload
+
+    def _question_reply(self, s: ClientSession, message: dict[str, Any], now: float) -> dict[str, Any]:
+        if s.finished:
+            return self._error(TIME_UP if s.timed_out else "答案已提交，请勿重复提交")
+        total = self.state.total
+        if total == 0:
+            return self._error("当前没有可用题目")
+        raw_index = message.get("index", 1)
+        if isinstance(raw_index, bool) or not isinstance(raw_index, int):
+            return self._error("index 必须是整数")
+        if raw_index < 1 or raw_index > total:
+            return self._error(f"题目序号超出范围：应为 1..{total}")
+        err = self._count_attempt(s, now)
+        if err is not None:
+            self._changed()
+            return err
+        self._ensure_order(s)
+        # 第 raw_index 道题在该考生本轮顺序里的真实题目（打乱时每人不同）
+        q = self.state.questions[s.order[raw_index - 1]]
+        # 进度只增不减，避免回看/重复请求把进度改小
+        s.current_index = max(s.current_index, raw_index)
+        self._changed()
+        payload: dict[str, Any] = {
+            "type": "question",
+            "index": raw_index,
+            "total": total,
+            "question": public_question(q),
+        }
+        payload.update(self._limits_payload(s, now))
+        return payload
+
+    def _submit(self, s: ClientSession, message: dict[str, Any], now: float) -> dict[str, Any]:
+        total = self.state.total
+        if s.finished:
+            return self._error("答案已提交，请勿重复提交")
+        answers = message.get("answers")
+        if not isinstance(answers, list):
+            return self._error("answers 必须是数组")
+        if not answers:
+            return self._error("提交内容为空：answers 数组不能为空")
+        if len(answers) != total:
+            return self._error(f"提交的答案数量应为 {total} 题，实际收到 {len(answers)} 题")
+
+        answered: dict[Any, str] = {}
+        used: set[Any] = set()
+        for item in answers:
+            if not isinstance(item, dict) or "id" not in item:
+                return self._error("answers 中每一项都必须是包含 id 和 answer 的对象")
+            qid = item["id"]
+            if isinstance(qid, bool) or not isinstance(qid, (int, str)):
+                return self._error(f"答案中的题目编号不合法：{qid!r}")
+            if self.state.index_of(qid) < 0:
+                return self._error(f"答案中包含未知的题目编号：{qid!r}")
+            key = self.state.index_of(qid)
+            if key in used:
+                return self._error(f"题目编号重复：{qid!r}")
+            used.add(key)
+            raw = item.get("answer", "")
+            answered[qid] = raw.strip() if isinstance(raw, str) else ""
+
+        if len(used) != total:
+            return self._error(f"提交的答案应覆盖全部 {total} 题")
+
+        correct = 0
+        for q in self.state.questions:
+            if answered.get(q["id"], "") == q["answer"]:
+                correct += 1
+
+        err = self._count_attempt(s, now)
+        if err is not None:
+            self._changed()
+            return err
+        s.finished = True
+        s.timed_out = False
+        s.correct = correct
+        s.answered = total
+        s.score = correct * self.state.points_per_question
+        s.current_index = total
+        s.submitted_at = now
+        s.elapsed_ms = self._elapsed_ms(message, s, now)
+        self._changed()
+
+        payload: dict[str, Any] = {
+            "type": "result",
+            "score": s.score,
+            "correct": correct,
+            "total": total,
+            "points_per_question": self.state.points_per_question,
+            "name": s.name,
+            "ip": s.ip,
+            "elapsed_ms": s.elapsed_ms,
+            "message": "测试结束",
+        }
+        payload.update(self._limits_payload(s, now))
+        return payload
+
+    @staticmethod
+    def _elapsed_ms(message: dict[str, Any], s: ClientSession, now: float) -> int:
+        raw = message.get("elapsed_ms")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw >= 0:
+            return int(raw)
+        if s.started_at is not None:
+            return max(0, int((now - s.started_at) * 1000))
+        return 0

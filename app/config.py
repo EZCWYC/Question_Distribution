@@ -1,0 +1,77 @@
+"""服务端配置读写（data/config.json）。"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "lan_ip": "",              # 保存的本机内网 IP，用于生成客户端
+    "port": 7891,              # 服务端口，默认 7891，可自定义
+    "points_per_question": 1,  # 每题分数
+    "max_attempts_per_ip": 0,  # 同一 IP 最多可参加的测试次数，0 表示不限
+    "max_exam_minutes": 0,     # 单次考试最长分钟数，0 表示不限
+    "shuffle_questions": False,  # 是否给每位考生打乱出题顺序
+    "files": [],               # 已导入的题目文件绝对路径
+    "active_file": "",         # 当前选中的题目文件
+    "initialized": False,      # 是否已完成首次初始化（自动导入示例题目）
+}
+
+
+def _valid_port(v: Any, default: int = 7891) -> int:
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        return default
+    return n if 1 <= n <= 65535 else default
+
+
+def _valid_points(v: Any, default: int = 1) -> int:
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        return default
+    return n if 1 <= n <= 1000 else default
+
+
+def _valid_nonneg_int(v: Any, default: int = 0, maximum: int = 100000) -> int:
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        return default
+    return n if 0 <= n <= maximum else default
+
+
+def load_config(path: str | Path) -> dict[str, Any]:
+    cfg = dict(DEFAULT_CONFIG)
+    cfg["files"] = []
+    p = Path(path)
+    if not p.exists():
+        return cfg
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return cfg
+    if not isinstance(raw, dict):
+        return cfg
+    if isinstance(raw.get("lan_ip"), str):
+        cfg["lan_ip"] = raw["lan_ip"].strip()
+    cfg["port"] = _valid_port(raw.get("port"))
+    cfg["points_per_question"] = _valid_points(raw.get("points_per_question"))
+    cfg["max_attempts_per_ip"] = _valid_nonneg_int(raw.get("max_attempts_per_ip"), 0, 999)
+    cfg["max_exam_minutes"] = _valid_nonneg_int(raw.get("max_exam_minutes"), 0, 1440)
+    cfg["shuffle_questions"] = bool(raw.get("shuffle_questions", False))
+    if isinstance(raw.get("files"), list):
+        cfg["files"] = [str(x) for x in raw["files"] if isinstance(x, str) and x.strip()]
+    if isinstance(raw.get("active_file"), str):
+        cfg["active_file"] = raw["active_file"]
+    cfg["initialized"] = bool(raw.get("initialized", False))
+    return cfg
+
+
+def save_config(path: str | Path, cfg: dict[str, Any]) -> None:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(p)
