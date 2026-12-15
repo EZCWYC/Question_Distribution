@@ -62,7 +62,7 @@ class QuestionsTests(unittest.TestCase):
         for p in sorted((ROOT / "questions").glob("*.json")):
             qs = load_questions(p)
             self.assertGreater(len(qs), 0)
-        first = load_questions(ROOT / "questions" / "信息技术基础.json")
+        first = load_questions(ROOT / "questions" / "信息技术基础(样例题目).json")
         self.assertEqual(first[0]["question"], "以下哪个是WinUI3的命名空间?")
 
 

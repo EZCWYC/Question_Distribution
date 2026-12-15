@@ -149,7 +149,7 @@ async function waitFor(cdp, expr, timeoutMs, label) {
     const btnText = await cdp.eval("document.getElementById('nextBtn').textContent.trim()");
     const expectedBtn = i === expectTotal ? "提交答案" : "下一题";
     if (btnText !== expectedBtn) throw new Error(`第 ${i} 题按钮文字应为 ${expectedBtn}，实际 ${btnText}`);
-    // 按测试题库的正确选项下标作答（信息技术基础.json 第 3 题正确答案为选项[2]）
+    // 按测试题库的正确选项下标作答（信息技术基础(样例题目).json 第 3 题正确答案为选项[2]）
     const answerIdx = [0, 0, 2, 0, 0];
     await cdp.eval(`document.querySelectorAll('#options .option')[${answerIdx[i - 1]}].click()`);
     const checked = await cdp.eval("document.querySelectorAll('#options .option.checked').length");

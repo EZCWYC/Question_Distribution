@@ -124,7 +124,7 @@ async function readOrder(cdp, total) {
   log("题号 1.." + expectTotal + " 递增显示  ok");
   log("本次题目顺序：" + JSON.stringify(order.map((t) => t.slice(0, 12))));
 
-  // 与题库原顺序（信息技术基础.json 第 1 题含 WinUI3）比较：打乱后第一题可能不是原第 1 题
+  // 与题库原顺序（信息技术基础(样例题目).json 第 1 题含 WinUI3）比较：打乱后第一题可能不是原第 1 题
   const answers = await cdp.eval("JSON.stringify(window.__orderProbe || null)");
   void answers;
 

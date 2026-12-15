@@ -17,9 +17,10 @@ Question_Distribution/
 │  ├─ client_builder.py      把服务端 IP 与端口注入模板并生成 HTML
 │  ├─ netinfo.py             扫描本机内网 IP
 │  ├─ config.py / paths.py   配置读写与路径解析
-├─ questions/                示例题库（JSON）
+├─ questions/                示例题库（JSON，文件名带“(样例题目)”标记）
 ├─ generated/                生成的客户端 HTML 输出目录
 ├─ data/config.json          运行配置（自动创建）
+├─ dist/                      打包产物（不纳入版本控制，由 build.bat 生成）
 └─ tests/                    单元测试、Qt 端到端、真实浏览器端到端
 ```
 
@@ -35,7 +36,7 @@ python app.py
 - 界面左侧为导航，右侧内容分成 **两个页面**（点击左侧“管理页面” / “设置”切换）：
   - **管理页面**：
     - **考试控制**：设置每题分数；点击 **开始考试** 后才允许下发题目，未开始时所有题目相关请求返回 `{"type":"error","message":"考试未开始"}`；再次点击按钮变为 **停止考试**，服务端会立即向所有在线客户端推送 `exam_stopped`（客户端马上显示“考试已停止”，无需等下一次请求）。
-    - **题库管理**：可多选导入 JSON 题目文件；用下拉框选择当前要下发的文件；“开始考试”后切换文件会自动结束本轮考试。
+- **题库管理**：可多选导入 JSON 题目文件；用下拉框选择当前要下发的文件；“开始考试”后切换文件会自动结束本轮考试。**打开题目文件夹** 按钮会直接在资源管理器中打开 `questions/`，方便放入或编辑 JSON 题库。内置的两份题库文件名分别为 `信息技术基础(样例题目).json` 与 `网络与安全(样例题目).json`，方便与自己的正式题库区分。
     - **生成客户端 HTML**：把当前选择的 IP 和**实际监听端口**写入 `generated/client_<IP>_<端口>.html`，将该文件发给学生用 Edge/Chrome/Firefox 打开即可。
     - **实时状态**：显示当前测试人、在线/已提交人数，以及每个客户端的姓名、IP、进度（如 `5/5`）、状态（已连接 / 等待开始 / 答题中 / 已结束 / 已超时 / 次数已用完 / 已断开）、分数（`分数：N`）。**同一 IP 只占一行**：刷新页面或断线重连产生的多个连接会合并显示，并展示该 IP 最后一次的状态。
   - **设置页面**：
@@ -116,9 +117,14 @@ python app.py
 
 直接双击或执行 `build.bat`，产物为 `dist\QuestionDistributionServer.exe`（PyInstaller `--onefile --windowed`，约 45 MB，内置 PySide6 界面、客户端 HTML 模板与示例题库）。
 
+- **`dist/` 已加入 `.gitignore`，不进版本库**：仓库只保存源码与构建脚本，exe 通过 GitHub Releases 发布（见下方说明），避免每次提交都把 45 MB 的二进制塞进 Git 历史。
 - 运行时首次启动会把内置示例题库释放到 exe 同目录的 `questions\`，配置写入 `data\config.json`，生成的客户端 HTML 输出到 `generated\`。
 - exe 支持与源码相同的参数：`--port 9000`、`--no-autostart`。
 - 手工打包等价命令见 `build.bat`；`app/paths.py` 中 frozen 模式通过 `_MEIPASS` 读取内置资源。
+
+### 获取构建成品
+
+从 [Releases](https://github.com/EZCWYC/Question_Distribution/releases) 下载 `QuestionDistributionServer.exe`，或本地执行 `build.bat` 自行构建。
 
 ## 测试
 

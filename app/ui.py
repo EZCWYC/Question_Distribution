@@ -271,8 +271,12 @@ class MainWindow(QMainWindow):
         self.btn_import.clicked.connect(self._import_files)
         self.btn_remove = QPushButton("移除选中")
         self.btn_remove.clicked.connect(self._remove_file)
+        self.btn_open_dir = QPushButton("打开题目文件夹")
+        self.btn_open_dir.setToolTip("在文件管理器中打开题目文件夹，可直接放入或编辑 JSON 题库")
+        self.btn_open_dir.clicked.connect(self._open_questions_dir)
         row4.addWidget(self.btn_import)
         row4.addWidget(self.btn_remove)
+        row4.addWidget(self.btn_open_dir)
         row4.addStretch(1)
         bank.addLayout(row4)
         self.bank_info = QLabel("尚未导入题目文件")
@@ -679,6 +683,24 @@ class MainWindow(QMainWindow):
             self._set_status(f"已导入 {added} 个题目文件")
         elif not errors:
             self._set_status("所选文件已在列表中")
+
+    def _questions_dir_path(self) -> Path:
+        """题目文件夹：优先用已存在的 questions/，不存在则创建。"""
+        target = questions_dir()
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return Path.home()
+        return target
+
+    def _open_questions_dir(self) -> None:
+        """在系统文件管理器中打开题目文件夹，方便直接放入/编辑 JSON 题库。"""
+        target = self._questions_dir_path()
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(target))):
+            QMessageBox.warning(self, "打开失败", f"无法打开题目文件夹：\n{target}\n请手动前往该目录。")
+            return
+        count = len(list(target.glob("*.json"))) if target.is_dir() else 0
+        self._set_status(f"已打开题目文件夹：{target}（当前 {count} 个 JSON 文件）")
 
     def _remove_file(self) -> None:
         idx = self.file_combo.currentIndex()

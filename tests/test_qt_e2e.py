@@ -29,7 +29,7 @@ from app.config import load_config
 from app.questions import load_questions
 from app.ui import MainWindow
 
-QUESTION_FILE = ROOT / "questions" / "信息技术基础.json"
+QUESTION_FILE = ROOT / "questions" / "信息技术基础(样例题目).json"
 
 
 def free_port() -> int:

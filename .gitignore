@@ -8,14 +8,12 @@ __pycache__/
 
 # PyInstaller
 build/
+dist/
 *.spec.bak
 
-# 运行时生成的数据与产物（exe 除外）
+# 运行时生成的数据与产物
 data/
 generated/
-dist/data/
-dist/generated/
-dist/questions/
 
 # 日志与临时文件
 *.log

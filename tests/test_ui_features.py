@@ -132,7 +132,8 @@ class UiFeatureTests(unittest.TestCase):
 
         # 管理页面：考试控制、题库管理、实时状态
         for w in (win.btn_exam, win.points_spin, win.file_combo, win.btn_import, win.btn_remove,
-                  win.bank_info, win.btn_gen, win.exam_hint, win.dash_title, win.dash_sub, win.table):
+                  win.btn_open_dir, win.bank_info, win.btn_gen, win.exam_hint, win.dash_title,
+                  win.dash_sub, win.table):
             self.assertTrue(win.page_manage.isAncestorOf(w), w)
         # 设置页面：网络设置 + 两个新限制
         for w in (win.ip_combo, win.ip_hint, win.port_spin, win.btn_apply_port,
@@ -217,6 +218,40 @@ class UiFeatureTests(unittest.TestCase):
             win2.bridge.stop()
             win2.close()
             win2.deleteLater()
+
+    # ---- 打开题目文件夹 ----
+    def test_open_questions_dir_button(self):
+        win = self.win
+        self.assertEqual(win.btn_open_dir.text(), "打开题目文件夹")
+        self.assertTrue(win.page_manage.isAncestorOf(win.btn_open_dir))
+        import app.ui as ui_module
+        opened: list[str] = []
+
+        class FakeServices:
+            @staticmethod
+            def openUrl(url):
+                opened.append(url.toLocalFile())
+                return True
+
+        original = ui_module.QDesktopServices
+        ui_module.QDesktopServices = FakeServices
+        try:
+            win.btn_open_dir.click()
+        finally:
+            ui_module.QDesktopServices = original
+        self.assertEqual(len(opened), 1)
+        from app.paths import questions_dir
+        self.assertEqual(Path(opened[0]), questions_dir())
+        self.assertTrue(questions_dir().is_dir())
+        self.assertIn("已打开题目文件夹", win.statusBar().currentMessage())
+
+    # ---- 内置题库名带“(样例题目)”标记 ----
+    def test_sample_question_files_are_marked(self):
+        from app.paths import questions_dir
+        names = sorted(p.name for p in questions_dir().glob("*.json"))
+        self.assertEqual(len(names), 2)
+        for name in names:
+            self.assertIn("(样例题目)", name)
 
     # ---- 同一 IP 合并为一行 ----
     def test_same_ip_rows_are_merged(self):

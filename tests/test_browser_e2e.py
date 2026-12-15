@@ -34,7 +34,7 @@ from tests.test_qt_e2e import free_port
 
 EDGE = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
 NODE = shutil.which("node") or r"D:\node.js\node.exe"
-QUESTION_FILE = ROOT / "questions" / "信息技术基础.json"
+QUESTION_FILE = ROOT / "questions" / "信息技术基础(样例题目).json"
 EXPECTED_SCORE = 5 * 5  # 5 题全对，每题 5 分
 
 
