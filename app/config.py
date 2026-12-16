@@ -12,6 +12,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "max_attempts_per_ip": 0,  # 同一 IP 最多可参加的测试次数，0 表示不限
     "max_exam_minutes": 0,     # 单次考试最长分钟数，0 表示不限
     "shuffle_questions": False,  # 是否给每位考生打乱出题顺序
+    "show_explanation_after_exam": False,  # 考试结束后是否允许考生查看题目解析
     "files": [],               # 已导入的题目文件绝对路径
     "active_file": "",         # 当前选中的题目文件
     "initialized": False,      # 是否已完成首次初始化（自动导入示例题目）
@@ -61,6 +62,7 @@ def load_config(path: str | Path) -> dict[str, Any]:
     cfg["max_attempts_per_ip"] = _valid_nonneg_int(raw.get("max_attempts_per_ip"), 0, 999)
     cfg["max_exam_minutes"] = _valid_nonneg_int(raw.get("max_exam_minutes"), 0, 1440)
     cfg["shuffle_questions"] = bool(raw.get("shuffle_questions", False))
+    cfg["show_explanation_after_exam"] = bool(raw.get("show_explanation_after_exam", False))
     if isinstance(raw.get("files"), list):
         cfg["files"] = [str(x) for x in raw["files"] if isinstance(x, str) and x.strip()]
     if isinstance(raw.get("active_file"), str):

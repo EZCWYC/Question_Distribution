@@ -13,7 +13,7 @@ if str(ROOT) not in sys.path:
 
 from app.client_builder import build_client_html, client_template_path, generate_client, read_ws_url
 from app.config import DEFAULT_CONFIG, load_config, save_config
-from app.questions import QuestionFileError, load_questions, normalize_questions, public_question
+from app.questions import QuestionFileError, explanation_question, load_questions, normalize_questions, public_question
 from app.server_core import EXAM_STOPPED, NOT_STARTED, TIME_UP, ExamService
 
 SAMPLE = [
@@ -40,6 +40,26 @@ class QuestionsTests(unittest.TestCase):
         q = public_question(SAMPLE[0])
         self.assertNotIn("answer", q)
         self.assertEqual(set(q), {"id", "question", "options"})
+
+    def test_normalize_keeps_explanation(self):
+        with_explain = [dict(SAMPLE[0], explanation=" 解析内容 "), dict(SAMPLE[1])]
+        qs = normalize_questions(with_explain)
+        self.assertEqual(qs[0]["explanation"], "解析内容")
+        self.assertEqual(qs[1]["explanation"], "")
+        self.assertEqual(set(qs[0]), {"id", "question", "options", "answer", "explanation"})
+        bad = normalize_questions([dict(SAMPLE[0], explanation=123)])
+        self.assertEqual(bad[0]["explanation"], "")
+
+    def test_explanation_question_keys(self):
+        q = explanation_question(dict(SAMPLE[0], explanation="解析"))
+        self.assertEqual(set(q), {"id", "question", "options", "answer", "explanation"})
+        self.assertEqual(q["answer"], SAMPLE[0]["answer"])
+        self.assertEqual(q["explanation"], "解析")
+
+    def test_sample_files_have_explanation(self):
+        for p in sorted((ROOT / "questions").glob("*.json")):
+            for q in load_questions(p):
+                self.assertTrue(q["explanation"].strip(), f"{p.name} 第 {q['id']} 题缺少解析")
 
     def test_bad_inputs(self):
         cases = [
@@ -615,6 +635,58 @@ class ServiceTests(unittest.TestCase):
         svc.set_limits(max_exam_minutes=1)
         msg = svc.handle("c1", "10.0.0.1", {"type": "get_limits"}, now=t0 + 9999)[0][1]
         self.assertEqual(msg["remaining_seconds"], 0)
+
+    def test_get_explanation_gate_and_payload(self):
+        qs = [dict(SAMPLE[0], explanation="WinUI3 命名空间"), dict(SAMPLE[1], explanation="超链接标签")]
+        svc = ExamService()
+        svc.start_exam(qs, 5)
+        svc.client_connected("c1", "10.0.0.1")
+        # 默认关闭：返回错误
+        res = svc.handle("c1", "10.0.0.1", {"type": "get_explanation", "answers": []})[0][1]
+        self.assertEqual(res["type"], "error")
+        svc.set_limits(show_explanation=True)
+        # 考试进行中：不提供解析
+        res = svc.handle("c1", "10.0.0.1", {"type": "get_explanation", "answers": []})[0][1]
+        self.assertEqual(res["type"], "error")
+        self.assertIn("进行中", res["message"])
+        # 交卷后结束考试：可查看解析，答案以服务端已提交的为准
+        svc.handle("c1", "10.0.0.1", {"type": "submit", "answers": [
+            {"id": 1, "answer": "Microsoft.UI.Xaml"}, {"id": 2, "answer": "<p>"}]})
+        svc.stop_exam()
+        res = svc.handle("c1", "10.0.0.1", {"type": "get_explanation", "answers": []})[0][1]
+        self.assertEqual(res["type"], "explanation")
+        self.assertEqual(res["total"], 2)
+        first, second = res["items"]
+        self.assertEqual((first["index"], first["your_answer"], first["correct"]), (1, "Microsoft.UI.Xaml", True))
+        self.assertEqual(first["answer"], "Microsoft.UI.Xaml")
+        self.assertEqual(first["explanation"], "WinUI3 命名空间")
+        self.assertEqual((second["index"], second["your_answer"], second["answer"], second["correct"]),
+                         (2, "<p>", "<a>", False))
+        # 客户端额外上报的答案不覆盖服务端权威答案
+        spoof = svc.handle("c1", "10.0.0.1", {"type": "get_explanation", "answers": [
+            {"id": 2, "answer": "<a>"}]})[0][1]
+        self.assertFalse(spoof["items"][1]["correct"])
+        # 未开启时即使结束也拒绝
+        svc.set_limits(show_explanation=False)
+        res = svc.handle("c1", "10.0.0.1", {"type": "get_explanation"})[0][1]
+        self.assertEqual(res["type"], "error")
+
+    def test_get_explanation_uses_reported_answers_when_not_submitted(self):
+        qs = [dict(SAMPLE[0], explanation="解析")]
+        svc = ExamService()
+        svc.set_limits(show_explanation=True)
+        svc.start_exam(qs, 5)
+        svc.client_connected("c1", "10.0.0.1")
+        svc.handle("c1", "10.0.0.1", {"type": "get_count"})
+        svc.stop_exam()
+        res = svc.handle("c1", "10.0.0.1", {"type": "get_explanation", "answers": [
+            {"id": 1, "answer": "Microsoft.UI.Xaml"}]})[0][1]
+        self.assertEqual(res["type"], "explanation")
+        self.assertTrue(res["items"][0]["correct"])
+        # 非法 id / 非字符串答案被忽略
+        res2 = svc.handle("c1", "10.0.0.1", {"type": "get_explanation", "answers": [
+            {"id": 99, "answer": "x"}, {"id": 1, "answer": 123}, "bad"]})[0][1]
+        self.assertEqual((res2["items"][0]["your_answer"], res2["items"][0]["correct"]), ("", False))
 
 
 class ClientBuilderTests(unittest.TestCase):

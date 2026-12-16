@@ -360,6 +360,22 @@ class BrowserE2ETests(unittest.TestCase):
         self.assertTrue(self.win.service.state.running)
         self.assertFalse(self.win.btn_exam.text() == "开始考试")
 
+    def test_real_browser_explanation_after_exam(self):
+        """考试结束后查看解析：进行中不显示入口；结束后可看题目、答案正误与解析。"""
+        events, urls = self._run_callback_server({"/start": "start", "/stop": "stop"})
+        self.win.explain_check.setChecked(True)
+        cdp_port = self._launch_edge()
+        self._run_node_script(
+            "browser_explanation_e2e.js",
+            [str(cdp_port), self.html_path.as_uri(), "张三", "5", urls["start"], urls["stop"]],
+            events,
+            {"start": lambda: self.win.btn_exam.click(), "stop": lambda: self.win.btn_exam.click()},
+        )
+        self.assertFalse(self.win.service.state.running)
+        s = list(self.win.service.sessions.values())[-1]
+        self.assertTrue(s.finished)
+        self.assertEqual(s.score, EXPECTED_SCORE)
+
     def test_real_browser_shuffle_and_exhausted_restart(self):
         """打乱出题顺序（题号仍 1..N 递增）+ 次数用完后重开客户端不再计时。"""
         events: dict = {}

@@ -291,7 +291,22 @@ class UiFeatureTests(unittest.TestCase):
         texts = [win.table.item(0, c).text() for c in range(5)]
         self.assertEqual(texts[3], "次数已用完")
 
-    # ---- 2. 停止考试：已连接客户端无需请求即可立即收到 exam_stopped ----
+    # ---- 题目解析开关：勾选后写入配置并同步到服务 ----
+    def test_explain_toggle_syncs_config_and_service(self):
+        win = self.win
+        self.assertFalse(win.explain_check.isChecked())
+        self.assertFalse(win.service.state.show_explanation)
+        win.explain_check.setChecked(True)
+        self.assertTrue(win.service.state.show_explanation)
+        self.assertTrue(load_config(self.cfg_path)["show_explanation_after_exam"])
+        win.service.client_connected("x", "1.1.1.1")
+        msg = win.service.handle("x", "1.1.1.1", {"type": "hello"})[0][1]
+        self.assertTrue(msg["show_explanation"])
+        win.explain_check.setChecked(False)
+        self.assertFalse(win.service.state.show_explanation)
+        self.assertFalse(load_config(self.cfg_path)["show_explanation_after_exam"])
+
+    # ---- 停止考试：已连接客户端无需请求即可立即收到 exam_stopped ----
     def test_exam_stopped_is_pushed_immediately(self):
         errors: list[BaseException] = []
         log: list[str] = []
@@ -312,7 +327,8 @@ class UiFeatureTests(unittest.TestCase):
                     # 服务端点击“停止考试”，客户端不发送任何请求，直接阻塞等待推送
                     self._run_in_main(lambda: self.win.btn_exam.click())
                     pushed = self._recv_type(ws, "exam_stopped")
-                    assert pushed == {"type": "exam_stopped", "message": "考试已停止"}, pushed
+                    assert pushed["type"] == "exam_stopped" and pushed["message"] == "考试已停止", pushed
+                    assert pushed.get("show_explanation") is False and pushed.get("running") is False, pushed
                     log.append("pushed exam_stopped immediately")
 
                     # 停止后请求仍被拦截

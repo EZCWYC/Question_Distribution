@@ -46,6 +46,8 @@ python app.py
       - **单次考试最长测试时间**（`max_exam_minutes`，0–1440 分钟，默认 `0` 不限）：从每位考生点击“开始答题”的时刻单独计时；到期后服务端由定时器自动结束该考生作答（状态“已超时”、分数 0）并主动推送 `exam_timeout`，后续答题/提交请求返回“考试时间已到”。老师重新开始后重新计时。填入 0 或点击 **恢复不限制** 即可取消时限。
     - **出题顺序**：
       - **打乱出题顺序**（`shuffle_questions`，默认关闭）：开启后每位考生拿到同一批题目的**不同顺序**（同一 IP 的每次重测也重新洗牌），避免抄袭。客户端显示的题号仍是 **第 1 / N 题** 递增，不会暴露题目的原始 `id`；交卷时按题目 `id` 计分，与顺序无关。
+    - **题目解析**：
+      - **考试结束后允许查看解析**（`show_explanation_after_exam`，默认关闭）：开启后，教师在“结束考试/停止考试”之后，客户端结果页与“考试已停止”提示层会出现 **查看解析** 按钮，可查看每题的题干、自己的答案正误、正确答案与题目解析；考试进行中或开关关闭时服务端拒绝该请求并提示原因。
     - 修改任一设置后立即保存到 `data/config.json` 并同步到当前服务，无需重启监听。
 - 所有数值输入框（每题分数、监听端口、限制次数/分钟）均不显示上下箭头，可直接键入数值。
 - 可选参数：`python app.py --port 9000`（本次使用指定端口）；`--no-autostart` 不自动监听。
@@ -60,14 +62,16 @@ python app.py
     "id": 1,
     "question": "以下哪个是WinUI3的命名空间?",
     "options": ["Microsoft.UI.Xaml", "System.Windows", "QtWidgets"],
-    "answer": "Microsoft.UI.Xaml"
+    "answer": "Microsoft.UI.Xaml",
+    "explanation": "WinUI3 的控件与命名空间位于 Microsoft.UI.Xaml 下。"
   }
 ]
 ```
 
 - 顶层为非空数组；每题必须有 `id`、`question`、`options`、`answer`，`answer` 必须是 `options` 之一，`id` 不能重复，至少 2 个不重复选项。
+- `explanation` 为可选字段，用于保存题目解析；缺失或不是字符串时按空字符串处理，客户端显示“（暂无解析）”。
 - 格式错误时导入会被拒绝并给出中文原因。
-- 服务端下发给客户端的题目都经过 `public_question()`，只含 `id / question / options`，**不含 `answer`**。
+- 服务端下发给客户端的题目都经过 `public_question()`，只含 `id / question / options`，**不含 `answer` 与 `explanation`**；仅在教师结束考试、解析开关开启后，才通过 `explanation` 消息下发答案与解析。
 
 ## 客户端交互
 
@@ -81,6 +85,7 @@ python app.py
    - 结果页新增 **重新测试** 按钮，并在按钮下方显示本轮还可重测的次数；点击后无需再次输入姓名即可重新开始一次新的测试，次数用完后按钮变灰并提示“本轮测试次数已用完”。
    - 结果页还有一个 **返回主界面** 按钮：关闭结果层回到欢迎页，主界面会显示 **上一轮得分：N 分**，同时展示当前剩余次数或“考试已结束”。
 6. 服务端点击 **停止考试** 时，所有在线客户端**立即**收到 `exam_stopped`（带最新剩余次数等状态）并弹出“考试已停止”提示层；点 **返回主界面** 回到欢迎页后，主界面上的次数提示位会显示 **“考试已结束”**（而不是“本轮可测试次数已用完”），等老师重新开始后自动恢复可开始状态。若考生已提交结束，则只同步主界面状态，不打断结果页。
+   - **查看解析**：教师开启“考试结束后允许查看解析”并点击“结束考试/停止考试”后，结果页与“考试已停止”提示层会出现 **查看解析** 按钮；点击后弹出解析面板，按题号逐题显示题干、**你的答案**、**正确答案**、**题目解析**，并用绿色/红色标出答对/答错。
 7. 超过单次最长测试时间时，客户端立即收到 `exam_timeout` 并弹出“考试时间已到”提示层，计时停止、作答被禁止；提示层同样提供 **重新测试** 与 **返回主界面** 按钮。**只要本轮还有剩余次数，超时后依然可以重新测试**（服务端会清掉超时结束状态并重新计时）。
 8. 同一 IP 达到重测次数上限时，服务端返回 `code: "retest_limit"` 的错误，客户端回到欢迎页并明确显示次数上限原因，**同时把“开始答题”置灰**（重新打开页面也会在握手阶段直接置灰）：点了既不会进入题目，服务端也不会为它计时。老师重新开始新一轮时服务端会主动推送 `exam_started`，客户端自动恢复可点状态。
 9. 断线会自动重连；重连后不会重复弹出握手提示。
@@ -92,7 +97,9 @@ python app.py
 | C→S | `hello` | 连接后立即发送 |
 | S→C | `handshake` | `{type, message, client_ip, name, ...限制字段}`；`name` 为该 IP 在本场考试中已填过的姓名（无则为空串） |
 | C→S | `get_limits` | 查询剩余次数与剩余时间，返回 `limits` |
-| S→C | `limits` | `{type:"limits", max_attempts, used_attempts, remaining_attempts, max_exam_minutes, remaining_seconds, timed_out, finished, running}` |
+| S→C | `limits` | `{type:"limits", max_attempts, used_attempts, remaining_attempts, max_exam_minutes, remaining_seconds, timed_out, finished, running, show_explanation}` |
+| C→S | `get_explanation` | `{type:"get_explanation", answers?:[{id, answer}]}`；查看题目解析。未开启返回错误；考试进行中返回错误；仅考试结束（教师点“停止考试”）后可查看。已交卷的会话以服务端记录为准，未交卷的会话采用本次上报的答案 |
+| S→C | `explanation` | `{type:"explanation", total, items:[{id, index, question, options, your_answer, answer, explanation, correct}]}`；`index` 从 1 递增，`correct` 表示考生答案是否与正确答案一致 |
 | C→S | `retest` | 同一连接重新测试；未开始考试返回“考试未开始”，次数用完返回 `code:"retest_limit"` |
 | S→C | `retest_ack` | `{type:"retest_ack", name, total, ...限制字段}`，客户端据此直接进入新一轮答题 |
 | C→S | `get_count` | 请求总题数；未开始返回“考试未开始” |
@@ -109,7 +116,7 @@ python app.py
 | S→C | `exam_started` | `{type:"exam_started", message:"考试已开始", name, ...限制字段}`；老师点击“开始考试”时推送给在线客户端，用于恢复被置灰的“开始答题”并刷新剩余次数 |
 | S→C | `error` | `{type:"error", message}`；达到同一 IP 重测上限时额外带 `code:"retest_limit"` |
 
-限制字段：`max_attempts`（0=不限）、`used_attempts`、`remaining_attempts`（`null`=不限）、`max_exam_minutes`（0=不限）、`remaining_seconds`（`null`=不限）、`timed_out`、`finished`、`running`。客户端只用 `remaining_seconds` 显示倒计时，实际结束仍由服务端判定并主动推送。
+限制字段：`max_attempts`（0=不限）、`used_attempts`、`remaining_attempts`（`null`=不限）、`max_exam_minutes`（0=不限）、`remaining_seconds`（`null`=不限）、`timed_out`、`finished`、`running`、`show_explanation`（是否允许在考试结束后查看解析）。客户端只用 `remaining_seconds` 显示倒计时，实际结束仍由服务端判定并主动推送。
 
 计分：`score = 正确题数 × 每题分数`，答案精确匹配；`answers` 必须恰好覆盖全部题目且 id 不重复；重复提交会被拒绝。超时结束的考试分数为 0。
 
@@ -132,7 +139,7 @@ python app.py
 python -m unittest discover -s tests -v     # 核心逻辑 + Qt 真实 WebSocket 端到端（需 QT_QPA_PLATFORM=offscreen 时请先设置）
 ```
 
-- `tests/test_core.py`：题库校验、A-e（去答案）、配置（含新限制键默认/非法回退）、`ExamService` 状态机与计分（含 `stop_exam` 通知、同一 IP 重测次数限制、按会话计时的超时结束）、HTML 生成。
+- `tests/test_core.py`：题库校验、A-e（去答案）、`explanation` 字段与 `explanation_question()`、`get_explanation` 的四种状态（开关关闭 / 考试进行中 / 交卷后结束 / 未交卷时采用上报答案）、配置（含新限制键默认/非法回退）、`ExamService` 状态机与计分（含 `stop_exam` 通知、同一 IP 重测次数限制、按会话计时的超时结束）、HTML 生成。
 - `tests/test_qt_e2e.py`：Qt 主窗口 + 真实 WebSocket 连接，覆盖未开始拦截、逐题请求、不泄露答案、提交计分、实时表格、重复提交、非法 JSON、切换端口重启。
 - `tests/test_ui_features.py`：两页布局（`QStackedWidget` 页面归属与切换）、全部 `QSpinBox` 去箭头、限制设置保存/载入/同步与“恢复不限制”、同一 IP 合并为一行、重测超限显示“次数已用完”、停止考试主动推送 `exam_stopped`、定时器主动推送 `exam_timeout` 及表格“已超时”、同一 IP 重测超限拦截。
 - `tests/test_browser_e2e.py` + `tests/browser_e2e.js`：Edge headless + CDP 打开生成的 HTML，真实触发 alert/prompt，验证握手弹窗、姓名输入、开始答题、逐题作答、按钮变“提交答案”、结果居中显示。
@@ -140,3 +147,4 @@ python -m unittest discover -s tests -v     # 核心逻辑 + Qt 真实 WebSocket
 - `tests/browser_order_and_exhaust_e2e.js`（同一文件中的 `test_real_browser_shuffle_and_exhausted_restart`）：真实浏览器验证打乱出题顺序（题号仍 1..N 递增、题目内容顺序改变），以及次数用完后刷新页面“开始答题”置灰、无倒计时、等待后仍不进入答题。
 - `tests/browser_back_and_end_e2e.js`（`test_real_browser_back_button_and_exam_end`）：真实浏览器验证结果页“返回主界面”、主界面显示“上一轮得分：N 分”、老师结束考试后主界面显示“考试已结束”、重新开始后恢复可开始。
 - `tests/browser_timeout_retest_e2e.js`（`test_real_browser_timeout_then_retest`）：真实浏览器验证超时提示层的“重新测试/返回主界面”按钮，以及超时后仍可重新测试并重新计时。
+- `tests/browser_explanation_e2e.js`（`test_real_browser_explanation_after_exam`）：开启“考试结束后允许查看解析”后，真实浏览器验证考试进行中不显示“查看解析”、教师结束考试后入口出现、解析面板逐题显示题干/你的答案/正确答案/题目解析并可关闭。

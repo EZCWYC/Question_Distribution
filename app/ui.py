@@ -441,6 +441,22 @@ class MainWindow(QMainWindow):
         self.shuffle_hint.setWordWrap(True)
         order.addWidget(self.shuffle_hint)
         layout.addWidget(order_box)
+
+        # 题目解析查看
+        explain_box = QGroupBox("题目解析")
+        ex = QVBoxLayout(explain_box)
+        ex.setSpacing(10)
+        self.explain_check = QCheckBox("考试结束后允许考生查看题目解析")
+        self.explain_check.setToolTip("开启后，教师点击“停止考试”后考生可在客户端查看答案正误与题目解析")
+        self.explain_check.toggled.connect(self._on_explain_toggled)
+        ex.addWidget(self.explain_check)
+        self.explain_hint = QLabel(
+            "开启后，考试结束（教师点击“停止考试”）后，考生可在客户端点击“查看解析”查看每道题的正确答案、"
+            "自己的作答是否正确以及题目解析。考试进行中不提供解析内容。"
+        )
+        self.explain_hint.setWordWrap(True)
+        ex.addWidget(self.explain_hint)
+        layout.addWidget(explain_box)
         layout.addStretch(1)
         return page
 
@@ -508,11 +524,15 @@ class MainWindow(QMainWindow):
         self.shuffle_check.blockSignals(True)
         self.shuffle_check.setChecked(bool(self.cfg.get("shuffle_questions", False)))
         self.shuffle_check.blockSignals(False)
+        self.explain_check.blockSignals(True)
+        self.explain_check.setChecked(bool(self.cfg.get("show_explanation_after_exam", False)))
+        self.explain_check.blockSignals(False)
         self.service.set_points(self.points_spin.value())
         self.service.set_limits(
             self.max_attempts_spin.value(),
             self.max_minutes_spin.value(),
             self.shuffle_check.isChecked(),
+            self.explain_check.isChecked(),
         )
         self._update_limits_hint()
 
@@ -538,6 +558,12 @@ class MainWindow(QMainWindow):
         self._save_cfg()
         self.service.set_limits(shuffle_questions=bool(checked))
         self._set_status("已开启打乱出题顺序：下一位开始测试的考生将拿到不同顺序" if checked else "已关闭打乱出题顺序")
+
+    def _on_explain_toggled(self, checked: bool) -> None:
+        self.cfg["show_explanation_after_exam"] = bool(checked)
+        self._save_cfg()
+        self.service.set_limits(show_explanation=bool(checked))
+        self._set_status("已开启：考试结束后考生可查看题目解析" if checked else "已关闭：考试结束后不提供题目解析")
 
     def _check_timeouts(self) -> None:
         """定时器回调：把到期的会话标记结束并立即推送 exam_timeout。"""
@@ -739,7 +765,14 @@ class MainWindow(QMainWindow):
             self.service.stop_exam()
             if was_running:
                 # 主动通知所有已连接客户端，无需等它们下一次请求
-                self.bridge.broadcast_json({"type": "exam_stopped", "message": EXAM_STOPPED})
+                self.bridge.broadcast_json(
+                    {
+                        "type": "exam_stopped",
+                        "message": EXAM_STOPPED,
+                        "show_explanation": self.explain_check.isChecked(),
+                        "running": False,
+                    }
+                )
             if not silent:
                 self.exam_hint.setText("考试已结束：不再下发题目数据。重新开始将清空本轮成绩与进度。")
         self._sync_exam_button()

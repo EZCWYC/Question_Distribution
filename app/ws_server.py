@@ -138,17 +138,5 @@ class WebSocketBridge(QObject):
                 pass
         return sent
 
-    def broadcast_json(self, payload: dict[str, Any]) -> int:
-        """向所有当前连接的客户端发送同一条 JSON 消息，返回成功发送的数量。"""
-        text = json.dumps(payload, ensure_ascii=False)
-        sent = 0
-        for sock in list(self._clients.values()):
-            try:
-                sock.sendTextMessage(text)
-                sent += 1
-            except RuntimeError:
-                pass
-        return sent
-
     def close_all(self) -> None:
         self.stop()

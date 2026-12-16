@@ -62,12 +62,17 @@ def normalize_questions(raw: Any) -> list[dict[str, Any]]:
         if answer not in clean_options:
             raise QuestionFileError(f"第 {i} 题的 answer 不在 options 中")
 
+        explanation = item.get("explanation", "")
+        if not isinstance(explanation, str):
+            explanation = ""
+
         result.append(
             {
                 "id": qid,
                 "question": stem.strip(),
                 "options": clean_options,
                 "answer": answer,
+                "explanation": explanation.strip(),
             }
         )
     return result
@@ -87,3 +92,14 @@ def load_questions(path: str | Path) -> list[dict[str, Any]]:
 def public_question(q: dict[str, Any]) -> dict[str, Any]:
     """下发给客户端的题目：只含 id/question/options，绝不包含 answer。"""
     return {"id": q["id"], "question": q["question"], "options": list(q["options"])}
+
+
+def explanation_question(q: dict[str, Any]) -> dict[str, Any]:
+    """考试结束后查看解析时下发的题目：包含正确答案与解析。"""
+    return {
+        "id": q["id"],
+        "question": q["question"],
+        "options": list(q["options"]),
+        "answer": q["answer"],
+        "explanation": q.get("explanation", "") if isinstance(q.get("explanation", ""), str) else "",
+    }

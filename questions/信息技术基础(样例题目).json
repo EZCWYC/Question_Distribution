@@ -3,30 +3,35 @@
     "id": 1,
     "question": "以下哪个是WinUI3的命名空间?",
     "options": ["Microsoft.UI.Xaml", "System.Windows", "QtWidgets"],
-    "answer": "Microsoft.UI.Xaml"
+    "answer": "Microsoft.UI.Xaml",
+    "explanation": "WinUI 3 的控件与窗口 API 位于 Microsoft.UI.Xaml 命名空间；System.Windows 属于 WPF，QtWidgets 属于 Qt。"
   },
   {
     "id": 2,
     "question": "在 Windows 操作系统中，用于显示文件扩展名的设置位于哪个位置？",
     "options": ["文件资源管理器 → 查看", "控制面板 → 时钟和区域", "任务管理器 → 启动", "设置 → 隐私和安全性"],
-    "answer": "文件资源管理器 → 查看"
+    "answer": "文件资源管理器 → 查看",
+    "explanation": "在文件资源管理器的“查看”选项卡中勾选“文件扩展名”，即可让已知类型的文件显示扩展名。"
   },
   {
     "id": 3,
     "question": "IPv4 地址 192.168.1.10 属于哪一类地址？",
     "options": ["A 类", "B 类", "C 类", "D 类"],
-    "answer": "C 类"
+    "answer": "C 类",
+    "explanation": "IPv4 地址首字节范围 192–223 为 C 类地址，默认子网掩码 255.255.255.0；192.168 网段同时属于私有地址。"
   },
   {
     "id": 4,
     "question": "下列哪一项是计算机中数据的最小存储单位？",
     "options": ["位（bit）", "字节（Byte）", "字（Word）", "千字节（KB）"],
-    "answer": "位（bit）"
+    "answer": "位（bit）",
+    "explanation": "位（bit）是二进制的一位，只能取 0 或 1，是计算机中数据的最小存储单位；1 字节等于 8 位。"
   },
   {
     "id": 5,
     "question": "在 HTML 中，用于定义超链接的标签是？",
     "options": ["<a>", "<p>", "<img>", "<div>"],
-    "answer": "<a>"
+    "answer": "<a>",
+    "explanation": "<a> 标签配合 href 属性定义超链接；<p> 是段落，<img> 是图片，<div> 是块级容器。"
   }
 ]

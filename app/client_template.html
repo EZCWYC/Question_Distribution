@@ -246,6 +246,47 @@
     color: #36507a; background: #eef3fb;
   }
   .result .back:hover { background: #e3ecfa; }
+  .result .explain-btn {
+    margin-top: 12px; width: 100%;
+    color: #0e7490; background: #ecfeff; border: 1px solid #a5f3fc;
+  }
+  .result .explain-btn:hover:not(:disabled) { background: #cffafe; }
+  .result .explain-btn:disabled { color: #93a2bb; background: #eef2f7; border-color: #e2e8f2; }
+  .explain-hint { margin-top: 8px; font-size: 13px; color: #b42318; line-height: 1.6; }
+
+  /* 解析覆盖层 */
+  .explain-box {
+    width: min(760px, 100%); max-height: 86vh; display: flex; flex-direction: column;
+    text-align: left; background: #fff; border-radius: 22px; padding: 26px 26px 20px;
+    box-shadow: 0 34px 80px rgba(0, 0, 0, .45);
+    animation: pop .3s cubic-bezier(.2, .9, .3, 1.2) both;
+  }
+  .explain-box h3 { margin: 0 0 4px; font-size: 20px; color: #0f1e3d; }
+  .explain-sub { color: #64748b; font-size: 13px; margin-bottom: 14px; }
+  .explain-list {
+    overflow-y: auto; flex: 1; padding-right: 6px;
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .explain-item {
+    border: 1px solid #dfe7f3; border-left: 4px solid #94a3b8; border-radius: 12px;
+    padding: 12px 14px; background: #fafcff;
+  }
+  .explain-item.ok { border-left-color: #10b981; background: #f0fdf9; }
+  .explain-item.bad { border-left-color: #ef4444; background: #fff5f5; }
+  .explain-q { font-weight: 700; font-size: 13px; color: #334867; margin-bottom: 6px; }
+  .explain-item.ok .explain-tag { color: #047857; }
+  .explain-item.bad .explain-tag { color: #b42318; }
+  .explain-stem { font-size: 15px; font-weight: 700; color: #0f1e3d; margin-bottom: 8px; line-height: 1.55; }
+  .explain-row { font-size: 13px; color: #475569; line-height: 1.7; word-break: break-word; }
+  .explain-row b { color: #1f2d49; }
+  .explain-row.answer b { color: #047857; }
+  .explain-row.mine.wrong b { color: #b42318; }
+  .explain-empty { color: #64748b; font-size: 14px; padding: 20px 0; text-align: center; }
+  .explain-box .back {
+    margin-top: 16px; width: 100%;
+    color: #36507a; background: #eef3fb;
+  }
+  .explain-box .back:hover { background: #e3ecfa; }
 
   @media (max-width: 560px) {
     body { padding: 16px 10px 32px; }
@@ -330,6 +371,8 @@
     <div class="end" id="endTitle">测试结束</div>
     <button class="retest" id="retestBtn" type="button">重新测试</button>
     <div class="retest-hint" id="retestHint"></div>
+    <button class="explain-btn hide" id="explainBtn" type="button">查看解析</button>
+    <div class="explain-hint" id="explainHint"></div>
     <button class="back" id="backBtn" type="button">返回主界面</button>
     <div class="sub">感谢参与，本页面可关闭。</div>
   </div>
@@ -343,7 +386,19 @@
     <div class="forced-detail" id="examDetail">本轮考试已停止，请等待老师重新开始。</div>
     <button class="retest" id="examRetestBtn" type="button">重新测试</button>
     <div class="retest-hint" id="examRetestHint"></div>
+    <button class="explain-btn hide" id="examExplainBtn" type="button">查看解析</button>
+    <div class="explain-hint" id="examExplainHint"></div>
     <button class="back" id="examAckBtn" type="button" style="margin-top: 12px;">返回主界面</button>
+  </div>
+</div>
+
+<!-- 题目解析 -->
+<div class="overlay" id="explainOverlay" role="dialog" aria-modal="true" aria-labelledby="explainTitle">
+  <div class="explain-box">
+    <h3 id="explainTitle">题目解析</h3>
+    <div class="explain-sub" id="explainSub">以下是本轮的题目、你的作答、正确答案与解析。</div>
+    <div class="explain-list" id="explainList"></div>
+    <button class="back" id="explainCloseBtn" type="button">关闭</button>
   </div>
 </div>
 
@@ -389,7 +444,15 @@
     examDetail: document.getElementById("examDetail"),
     examAckBtn: document.getElementById("examAckBtn"),
     examRetestBtn: document.getElementById("examRetestBtn"),
-    examRetestHint: document.getElementById("examRetestHint")
+    examRetestHint: document.getElementById("examRetestHint"),
+    explainBtn: document.getElementById("explainBtn"),
+    explainHint: document.getElementById("explainHint"),
+    examExplainBtn: document.getElementById("examExplainBtn"),
+    examExplainHint: document.getElementById("examExplainHint"),
+    explainOverlay: document.getElementById("explainOverlay"),
+    explainList: document.getElementById("explainList"),
+    explainSub: document.getElementById("explainSub"),
+    explainCloseBtn: document.getElementById("explainCloseBtn")
   };
 
   var state = {
@@ -419,7 +482,12 @@
     remainingSeconds: null,  // null 表示不限
     retesting: false,
     lastScore: null,         // 上一轮得分，用于主界面展示
-    examEnded: false         // 老师已结束本轮考试（结束消息后的主界面状态）
+    examEnded: false,        // 老师已结束本轮考试（结束消息后的主界面状态）
+    showExplanation: false,  // 服务端是否开启“考试结束后查看解析”
+    examRunning: false,      // 服务端考试是否正在进行中
+    lastAnswers: [],         // 最近一轮的作答 [{id, answer}]，查看解析时上报
+    askingExplanation: false,
+    fetchingQuestion: false
   };
 
   // ---------- 小工具 ----------
@@ -537,14 +605,27 @@
       state.remainingAttempts = msg.remaining_attempts;
     }
     if (typeof msg.max_exam_minutes === "number") state.maxMinutes = msg.max_exam_minutes;
+    if (typeof msg.running === "boolean") state.examRunning = msg.running;
+    if (typeof msg.show_explanation === "boolean") state.showExplanation = msg.show_explanation;
     if (msg.remaining_seconds === null) {
       state.deadlineAt = null;
     } else if (typeof msg.remaining_seconds === "number") {
       // 以服务端剩余秒数为准，避免本地时钟误差越拉越大
       state.deadlineAt = Date.now() + msg.remaining_seconds * 1000;
     }
+    renderExplainEntry();
     renderLeftTime();
     renderAttempts();
+  }
+  // 服务端开启解析且本轮考试已结束（非进行中）时，显示“查看解析”入口
+  function renderExplainEntry() {
+    var show = state.showExplanation && state.examRunning === false;
+    els.explainBtn.classList.toggle("hide", !show);
+    els.examExplainBtn.classList.toggle("hide", !show);
+    if (!show) {
+      els.explainHint.textContent = "";
+      els.examExplainHint.textContent = "";
+    }
   }
   function startTimer() {
     if (state.startedAt) return;
@@ -658,7 +739,8 @@
         els.countText.textContent = "共 " + state.total + " 题";
         state.waiting = false;
         applyLimits(msg);
-        if (state.started && !state.finished && state.currentIndex === 0) {
+        if (state.started && !state.finished && state.currentIndex === 0
+            && !state.currentQuestion && !state.fetchingQuestion) {
           requestQuestion(1);
         }
         break;
@@ -675,6 +757,16 @@
         state.serverName = state.name;
         els.nameText.textContent = state.name || "未填写";
         applyLimits(msg);
+        if (typeof msg.total === "number" && msg.total > 0) {
+          state.total = msg.total;
+          els.countText.textContent = "共 " + state.total + " 题";
+        }
+        // 若考试已开始且尚未拿到第一题，主动补发题目请求（防 get_count 丢失/失败）
+        if (state.started && !state.finished && state.currentIndex === 0
+            && !state.currentQuestion && !state.fetchingQuestion) {
+          state.waiting = false;
+          requestQuestion(1);
+        }
         break;
 
       case "result":
@@ -694,6 +786,11 @@
         applyLimits(msg);
         // 重测已获服务端许可：直接进入答题，姓名沿用
         afterRetestStart();
+        break;
+
+      case "explanation":
+        state.waiting = false;
+        renderExplanation(msg);
         break;
 
       case "limits":
@@ -749,6 +846,7 @@
   }
 
   function forceEnd(title, detail) {
+    if (state.answers.length) state.lastAnswers = state.answers.slice();
     stopTimer();
     state.finished = true;
     state.started = false;
@@ -760,6 +858,7 @@
     state.startedAt = 0;
     state.elapsedMs = 0;
     state.waiting = false;
+    state.fetchingQuestion = false;
     els.startBtn.disabled = true;
     els.nextBtn.disabled = true;
     els.examTitle.textContent = title;
@@ -770,6 +869,14 @@
 
   function handleError(message, code) {
     var target = state.started ? els.quizNotice : els.welcomeNotice;
+    state.fetchingQuestion = false;
+    // 解析请求失败：把原因显示在“查看解析”按钮下方
+    if (state.askingExplanation) {
+      state.askingExplanation = false;
+      var hintEl = els.examOverlay.classList.contains("show") ? els.examExplainHint : els.explainHint;
+      hintEl.textContent = message || "暂时无法查看解析。";
+      return;
+    }
     // 已被服务端强制结束（停止考试/超时）：忽略随后到达的旧请求错误，避免覆盖强制结束提示
     if (els.examOverlay.classList.contains("show")) return;
     if (code === "retest_limit") {
@@ -788,13 +895,29 @@
       return;
     }
     if (message === "考试未开始") {
-      // 回到未开始状态，等待老师点击“开始考试”
+      // 服务端未开始/已停止：停止计时并提示，但不把统计栏退回默认的“共 - 题 / 尚未开始”
       showNotice(target, "考试未开始，请等待老师开始考试后重试。", "");
       if (!state.started) {
         els.startBtn.disabled = state.remainingAttempts != null && state.remainingAttempts <= 0;
       } else {
-        // 已点开始但考试被结束或尚未开始：停止计时并回到欢迎页
-        resetToWelcome(message);
+        stopTimer();
+        state.started = false;
+        state.currentIndex = 0;
+        state.currentQuestion = null;
+        state.answers = [];
+        state.selected = "";
+        state.waiting = false;
+        els.quiz.classList.remove("show");
+        els.welcome.style.display = "";
+        if (state.total > 0) {
+          els.countText.textContent = "共 " + state.total + " 题";
+        }
+        els.indexText.textContent = "尚未开始";
+        els.progressBar.style.width = "0%";
+        els.nextBtn.textContent = "下一题";
+        els.nextBtn.className = "btn-primary";
+        els.startBtn.disabled = false;
+        showNotice(els.welcomeNotice, "考试未开始，请等待老师开始考试后重试。", "");
       }
       return;
     }
@@ -817,6 +940,7 @@
     state.selected = "";
     state.startedAt = 0;
     state.elapsedMs = 0;
+    state.fetchingQuestion = false;
     els.timerText.textContent = "00:00";
     els.quiz.classList.remove("show");
     els.welcome.style.display = "";
@@ -848,11 +972,11 @@
     state.retesting = false;
     state.started = true;
     state.finished = false;
-    state.total = 0;
     state.currentIndex = 0;
     state.currentQuestion = null;
     state.answers = [];
     state.selected = "";
+    state.fetchingQuestion = false;
     // 从点击“开始答题”的这一刻开始计时（不是收到第一题时）
     stopTimer();
     state.startedAt = Date.now();
@@ -862,7 +986,8 @@
     els.startBtn.disabled = true;
     showNotice(els.welcomeNotice, "", "");
     showNotice(els.quizNotice, "", "");
-    els.countText.textContent = "共 - 题";
+    // 统计栏保留服务端已知题数，未知时显示“共 … 题”，绝不回写“共 - 题”
+    els.countText.textContent = state.total > 0 ? "共 " + state.total + " 题" : "共 … 题";
     els.indexText.textContent = "正在获取题目…";
     els.progressBar.style.width = "0%";
     els.quiz.classList.remove("show");
@@ -911,6 +1036,7 @@
   function requestQuestion(index) {
     if (state.waiting) return;
     state.waiting = true;
+    state.fetchingQuestion = true;
     els.nextBtn.disabled = true;
     showNotice(els.quizNotice, "", "");
     send({ type: "get_question", index: index });
@@ -918,6 +1044,7 @@
 
   function showQuestion(msg) {
     var q = msg.question || {};
+    state.fetchingQuestion = false;
     state.currentIndex = Number(msg.index) || 0;
     state.total = Number(msg.total) || state.total;
     state.currentQuestion = q;
@@ -979,6 +1106,7 @@
       if (state.answers[i].id === item.id) { state.answers[i] = item; existed = true; break; }
     }
     if (!existed) state.answers.push(item);
+    state.lastAnswers = state.answers.slice();
     return true;
   }
 
@@ -1003,6 +1131,7 @@
     els.nextBtn.disabled = true;
     tickTimer();
     var answers = state.answers.slice();
+    state.lastAnswers = answers.slice();
     var elapsedMs = state.elapsedMs;
     var payload = {
       type: "submit",
@@ -1040,6 +1169,48 @@
     renderAttempts();
   }
 
+  // 点击“查看解析”：请服务端校验并下发题目、正确答案与解析
+  function requestExplanation() {
+    if (state.waiting) return;
+    var hintEl = els.examOverlay.classList.contains("show") ? els.examExplainHint : els.explainHint;
+    state.waiting = true;
+    state.askingExplanation = true;
+    hintEl.textContent = "正在加载解析…";
+    var ok = send({ type: "get_explanation", answers: state.lastAnswers.slice() });
+    if (!ok) {
+      state.waiting = false;
+      state.askingExplanation = false;
+      hintEl.textContent = "连接已断开，请稍候重试。";
+    }
+  }
+
+  function renderExplanation(msg) {
+    state.askingExplanation = false;
+    els.explainHint.textContent = "";
+    els.examExplainHint.textContent = "";
+    var items = Array.isArray(msg.items) ? msg.items : [];
+    els.explainSub.textContent = "共 " + items.length + " 题：绿色表示答对，红色表示答错。";
+    els.explainList.innerHTML = "";
+    if (!items.length) {
+      els.explainList.innerHTML = '<div class="explain-empty">暂无题目解析。</div>';
+    }
+    items.forEach(function (it) {
+      var div = document.createElement("div");
+      div.className = "explain-item " + (it.correct ? "ok" : "bad");
+      var mine = it.your_answer ? escapeHtml(it.your_answer) : "（未作答）";
+      var tag = it.correct ? "✔ 回答正确" : "✘ 回答错误";
+      div.innerHTML =
+        '<div class="explain-q">第 ' + escapeHtml(it.index) + ' 题 · <span class="explain-tag">' + tag + '</span></div>' +
+        '<div class="explain-stem">' + escapeHtml(it.question || "") + '</div>' +
+        '<div class="explain-row mine' + (it.correct ? "" : " wrong") + '">你的答案：<b>' + mine + '</b></div>' +
+        '<div class="explain-row answer">正确答案：<b>' + escapeHtml(it.answer || "") + '</b></div>' +
+        '<div class="explain-row">题目解析：' + (it.explanation ? escapeHtml(it.explanation) : "（暂无解析）") + '</div>';
+      els.explainList.appendChild(div);
+    });
+    els.explainOverlay.classList.add("show");
+    els.explainList.scrollTop = 0;
+  }
+
   // 关闭结果层，回到主界面（主界面显示上一轮分数与当前次数/结束状态）
   function backToWelcome(message) {
     els.resultOverlay.classList.remove("show");
@@ -1058,6 +1229,11 @@
   });
   els.backBtn.addEventListener("click", function () {
     backToWelcome("");
+  });
+  els.explainBtn.addEventListener("click", requestExplanation);
+  els.examExplainBtn.addEventListener("click", requestExplanation);
+  els.explainCloseBtn.addEventListener("click", function () {
+    els.explainOverlay.classList.remove("show");
   });
   els.examAckBtn.addEventListener("click", function () {
     backToWelcome("");

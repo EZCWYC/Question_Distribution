@@ -11,7 +11,7 @@ import random
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from .questions import public_question
+from .questions import explanation_question, public_question
 
 NOT_STARTED = "考试未开始"
 TIME_UP = "考试时间已到"
@@ -36,6 +36,7 @@ class ClientSession:
     timed_out: bool = False         # 是否因超时被强制结束
     rejected: bool = False          # 是否因为超过该 IP 的重测次数而被拒绝
     order: list[int] = field(default_factory=list)  # 该考生本轮题目顺序（state.questions 下标）
+    answers: dict[Any, str] = field(default_factory=dict)  # 本轮提交的答案：题目 id -> 考生所选
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -69,6 +70,7 @@ class ExamState:
     max_attempts_per_ip: int = 0   # 同一 IP 每轮最多可开始的测试次数，0 表示不限
     max_exam_minutes: int = 0      # 单次考试最长分钟数，0 表示不限
     shuffle_questions: bool = False  # 是否给每位考生打乱出题顺序
+    show_explanation: bool = False   # 考试结束后是否允许考生查看解析
 
     @property
     def total(self) -> int:
@@ -122,6 +124,7 @@ class ExamService:
         max_attempts_per_ip: int | None = None,
         max_exam_minutes: int | None = None,
         shuffle_questions: bool | None = None,
+        show_explanation: bool | None = None,
     ) -> None:
         """更新限制配置；0 表示不限。"""
         if max_attempts_per_ip is not None:
@@ -130,6 +133,8 @@ class ExamService:
             self.state.max_exam_minutes = max(0, int(max_exam_minutes))
         if shuffle_questions is not None:
             self.state.shuffle_questions = bool(shuffle_questions)
+        if show_explanation is not None:
+            self.state.show_explanation = bool(show_explanation)
 
     def start_exam(self, questions: list[dict[str, Any]], points_per_question: int) -> None:
         """开始一场新考试：清空上一轮成绩与进度，状态置为进行中。"""
@@ -153,6 +158,7 @@ class ExamService:
             s.timed_out = False
             s.rejected = False
             s.order = []
+            s.answers = {}
         self._changed()
 
     def stop_exam(self) -> list[tuple[str, dict[str, Any]]]:
@@ -330,6 +336,7 @@ class ExamService:
             "timed_out": s.timed_out,
             "finished": s.finished,
             "running": self.state.running,
+            "show_explanation": self.state.show_explanation,
         }
 
     def _limits_message(self, s: ClientSession, now: float) -> dict[str, Any]:
@@ -379,6 +386,9 @@ class ExamService:
 
         if mtype == "retest":
             return [(client_id, self._retest(s, now))]
+
+        if mtype == "get_explanation":
+            return [(client_id, self._explanation(s, message))]
 
         # 超时拦截：已超时会话的后续请求统一返回时间到；刚超时的会话立即标记并提示
         if mtype in ("get_count", "get_question", "submit"):
@@ -473,6 +483,7 @@ class ExamService:
         s.attempt_counted = False
         s.started_at = None
         s.order = []
+        s.answers = {}
 
     def _retest(self, s: ClientSession, now: float) -> dict[str, Any]:
         """同一连接重新测试：清空本轮作答状态，并重新计入一次测试次数。"""
@@ -578,6 +589,7 @@ class ExamService:
             return err
         s.finished = True
         s.timed_out = False
+        s.answers = answered
         s.correct = correct
         s.answered = total
         s.score = correct * self.state.points_per_question
@@ -599,6 +611,49 @@ class ExamService:
         }
         payload.update(self._limits_payload(s, now))
         return payload
+
+    def _explanation(self, s: ClientSession, message: dict[str, Any]) -> dict[str, Any]:
+        """考试结束后查看解析：题目、考生答案、正确答案与解析。"""
+        if not self.state.show_explanation:
+            return self._error("老师未开启解析")
+        if self.state.running:
+            return self._error("考试进行中，结束后才能查看解析")
+        # 以服务端记录的已提交答案为权威；未交卷/超时的会话则采用客户端随请求上报的作答
+        answered: dict[Any, str] = {}
+        raw = message.get("answers")
+        if isinstance(raw, list):
+            by_id = {q["id"]: q for q in self.state.questions}
+            for item in raw:
+                if not isinstance(item, dict) or "id" not in item:
+                    continue
+                qid = item["id"]
+                if isinstance(qid, bool) or qid not in by_id:
+                    continue
+                val = item.get("answer", "")
+                answered[qid] = val.strip() if isinstance(val, str) else ""
+        if s.finished and s.answers:
+            answered.update(s.answers)
+        self._ensure_order(s)
+        items: list[dict[str, Any]] = []
+        for pos, qidx in enumerate(s.order, start=1):
+            if qidx < 0 or qidx >= len(self.state.questions):
+                continue
+            q = self.state.questions[qidx]
+            data = explanation_question(q)
+            your = answered.get(q["id"], "")
+            items.append(
+                {
+                    "id": data["id"],
+                    "index": pos,
+                    "question": data["question"],
+                    "options": data["options"],
+                    "your_answer": your,
+                    "answer": data["answer"],
+                    "explanation": data["explanation"],
+                    "correct": your == data["answer"],
+                }
+            )
+        return {"type": "explanation", "total": len(items), "items": items}
 
     @staticmethod
     def _elapsed_ms(message: dict[str, Any], s: ClientSession, now: float) -> int:
