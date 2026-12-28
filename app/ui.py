@@ -9,6 +9,7 @@ from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QAbstractSpinBox,
+    QApplication,
     QComboBox,
     QCheckBox,
     QFileDialog,
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QStackedWidget,
     QStatusBar,
@@ -44,27 +46,31 @@ QMainWindow, QWidget#central, QStackedWidget { background: #f3f6fb; }
 QWidget#page { background: #f3f6fb; }
 QGroupBox {
     background: #ffffff; border: 1px solid #dfe7f3; border-radius: 12px;
-    margin-top: 14px; padding: 16px 14px 12px; font-weight: 600; color: #1f2d49;
+    margin-top: 14px; padding: 16px 14px 12px; font-weight: 700; color: #1f2d49;
 }
 QGroupBox::title { subcontrol-origin: margin; left: 14px; padding: 0 6px; color: #1e40af; }
 QLabel { color: #35476a; font-size: 13px; }
-QLabel#titleLabel { font-size: 22px; font-weight: 800; color: #0f1e3d; }
+QLabel#titleLabel { font-size: 22px; font-weight: 700; color: #0f1e3d; }
 QLabel#subTitle { color: #64748b; font-size: 12px; }
 QLabel#serverBadge {
     background: #e8f1ff; color: #1d4ed8; border: 1px solid #c7dcff;
-    border-radius: 9px; padding: 6px 12px; font-weight: 600;
+    border-radius: 9px; padding: 6px 12px; font-weight: 700;
 }
 QLabel#serverBadge[listening="false"] { background: #fff1f0; color: #b42318; border-color: #ffd0cc; }
-QLabel#dashboardBig { font-size: 26px; font-weight: 800; color: #0f1e3d; }
+QLabel#dashboardBig { font-size: 26px; font-weight: 700; color: #0f1e3d; }
+QCheckBox { color: #1f2d49; }
 QComboBox, QSpinBox {
     background: #ffffff; border: 1px solid #cfd9ea; border-radius: 8px;
     padding: 6px 10px; min-height: 22px; color: #1f2d49; font-size: 13px;
 }
 QComboBox::drop-down { border: none; width: 24px; }
-QComboBox QAbstractItemView { background: #ffffff; selection-background-color: #dbeafe; selection-color: #1e3a8a; }
+QComboBox QAbstractItemView {
+    background: #ffffff; color: #1f2d49;
+    selection-background-color: #dbeafe; selection-color: #1e3a8a;
+}
 QPushButton {
     background: #eef2f9; color: #24344f; border: 1px solid #d5dfee; border-radius: 8px;
-    padding: 7px 14px; font-weight: 600; font-size: 13px;
+    padding: 7px 14px; font-weight: 700; font-size: 13px;
 }
 QPushButton:hover { background: #e3eaf6; }
 QPushButton:disabled { color: #a3adbd; background: #f2f5f9; }
@@ -80,19 +86,26 @@ QTableWidget {
 }
 QHeaderView::section {
     background: #eef4fd; color: #1e3a8a; border: none; border-bottom: 1px solid #dbe5f4;
-    padding: 8px 6px; font-weight: 700; font-size: 12.5px;
+    padding: 8px 6px; font-weight: 700; font-size: 13px;
 }
 QStatusBar { background: #e9eff8; color: #3d4f70; }
 QFrame#sideBar { background: #ffffff; border-right: 1px solid #dfe7f3; }
-QLabel#sideBrand { font-size: 18px; font-weight: 800; color: #0f1e3d; padding: 0 8px; }
-QLabel#sideHint { color: #7a8ba8; font-size: 11.5px; padding: 0 8px; }
+QLabel#sideBrand { font-size: 18px; font-weight: 700; color: #0f1e3d; padding: 0 8px; }
+QLabel#sideHint { color: #7a8ba8; font-size: 12px; padding: 0 8px; }
+QScrollArea { background: #f3f6fb; border: none; }
+QScrollArea > QWidget > QWidget { background: #f3f6fb; }
+QScrollBar:vertical { background: transparent; width: 10px; margin: 2px 0; }
+QScrollBar::handle:vertical { background: #c7d4e8; border-radius: 5px; min-height: 30px; }
+QScrollBar::handle:vertical:hover { background: #a9bcd8; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
 QPushButton#sideNav {
     background: transparent; color: #46597a; border: 1px solid transparent;
     text-align: left; padding: 11px 16px; font-size: 14px; font-weight: 700; border-radius: 10px;
 }
 QPushButton#sideNav:hover { background: #eef4ff; }
 QPushButton#sideNav[active="true"] { background: #2563eb; color: #ffffff; border-color: #2563eb; }
-QLabel#pageTitle { font-size: 20px; font-weight: 800; color: #0f1e3d; }
+QLabel#pageTitle { font-size: 20px; font-weight: 700; color: #0f1e3d; }
 QLabel#pageSub { color: #64748b; font-size: 12px; }
 """
 
@@ -101,12 +114,63 @@ def _short_name(path: str) -> str:
     return Path(path).name
 
 
+# 界面样式表全部按浅色设计（白底 + 深色文字）。Windows 深色模式下 Qt 调色板会把
+# 默认文字/勾选框前景变成白色，而样式表指定的白底不变，导致下拉列表与复选框文字
+# 变成“白底白字”看不见。这里把应用配色固定为浅色；旧版 Qt 没有 setColorScheme
+# 时退回到显式写入浅色调色板。
+_LIGHT_PALETTE = {
+    "WindowText": "#000000",
+    "Text": "#1f2d49",
+    "ButtonText": "#1f2d49",
+    "BrightText": "#ffffff",
+    "Base": "#ffffff",
+    "AlternateBase": "#f8fafc",
+    "Window": "#f3f6fb",
+    "Button": "#ffffff",
+    "ToolTipBase": "#ffffff",
+    "ToolTipText": "#1f2d49",
+    "Highlight": "#2563eb",
+    "HighlightedText": "#ffffff",
+    "PlaceholderText": "#8a9ab3",
+    "Mid": "#cfd9ea",
+    "Dark": "#94a3b8",
+    "Light": "#ffffff",
+}
+
+
+def apply_light_theme(app: QApplication | None = None) -> None:
+    """强制服务端使用浅色外观，不受系统深色模式影响。"""
+    from PySide6.QtGui import QPalette
+
+    app = app or QApplication.instance()
+    if app is None:
+        return
+    h = app.styleHints()
+    setter = getattr(h, "setColorScheme", None)
+    if setter is not None:
+        try:
+            setter(Qt.ColorScheme.Light)
+        except (RuntimeError, TypeError, ValueError):
+            pass
+    pal = app.palette()
+    for role_name, color in _LIGHT_PALETTE.items():
+        role = getattr(QPalette.ColorRole, role_name, None)
+        if role is not None:
+            pal.setColor(role, QColor(color))
+    for role_name in ("WindowText", "Text", "ButtonText"):
+        role = getattr(QPalette.ColorRole, role_name, None)
+        if role is not None:
+            pal.setColor(QPalette.ColorGroup.Disabled, role, QColor("#94a3b8"))
+    app.setPalette(pal)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, config_path: Path | None = None, auto_start: bool = True, initial_port: int | None = None) -> None:
         super().__init__()
         self.setWindowTitle(APP_TITLE)
         self.resize(1100, 760)
         self.setMinimumSize(960, 680)
+        apply_light_theme(QApplication.instance())
         self.setStyleSheet(STYLE)
 
         self._config_path = config_path or (data_dir() / "config.json")
@@ -263,6 +327,7 @@ class MainWindow(QMainWindow):
         row3.addWidget(QLabel("当前下发的题目文件："))
         self.file_combo = QComboBox()
         self.file_combo.setMinimumWidth(140)
+        self.file_combo.setToolTip("选择当前要下发给考生的题目文件（来自 questions 文件夹）")
         self.file_combo.currentIndexChanged.connect(self._on_file_changed)
         row3.addWidget(self.file_combo, 1)
         bank.addLayout(row3)
@@ -323,9 +388,15 @@ class MainWindow(QMainWindow):
         return page
 
     def _build_settings_page(self) -> QWidget:
+        # 设置项较多，放进滚动区：窗口高度不足时出现滚动条，标签不再被纵向挤压/重叠
+        scroll = QScrollArea(objectName="settingsScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         page = QWidget(objectName="page")
+        scroll.setWidget(page)
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(0, 0, 8, 0)
         layout.setSpacing(10)
 
         titles = QVBoxLayout()
@@ -450,15 +521,25 @@ class MainWindow(QMainWindow):
         self.explain_check.setToolTip("开启后，教师点击“停止考试”后考生可在客户端查看答案正误与题目解析")
         self.explain_check.toggled.connect(self._on_explain_toggled)
         ex.addWidget(self.explain_check)
+        self.explain_exhausted_check = QCheckBox("允许考试尝试次数用完后查看解析")
+        self.explain_exhausted_check.setToolTip("开启后，同一 IP 的测试次数用完后，考生无需等教师停止考试即可查看解析")
+        self.explain_exhausted_check.toggled.connect(self._on_explain_exhausted_toggled)
+        ex.addWidget(self.explain_exhausted_check)
         self.explain_hint = QLabel(
             "开启后，考试结束（教师点击“停止考试”）后，考生可在客户端点击“查看解析”查看每道题的正确答案、"
             "自己的作答是否正确以及题目解析。考试进行中不提供解析内容。"
         )
         self.explain_hint.setWordWrap(True)
         ex.addWidget(self.explain_hint)
+        self.explain_exhausted_hint = QLabel(
+            "开启后，同一 IP 的测试次数用完后即可查看解析，即使教师尚未停止本轮考试；"
+            "正在作答最后一次考试期间不可提前查看。"
+        )
+        self.explain_exhausted_hint.setWordWrap(True)
+        ex.addWidget(self.explain_exhausted_hint)
         layout.addWidget(explain_box)
         layout.addStretch(1)
-        return page
+        return scroll
 
     # ------------------------------------------------------------------ 配置与监听
     def _set_status(self, text: str) -> None:
@@ -527,12 +608,18 @@ class MainWindow(QMainWindow):
         self.explain_check.blockSignals(True)
         self.explain_check.setChecked(bool(self.cfg.get("show_explanation_after_exam", False)))
         self.explain_check.blockSignals(False)
+        self.explain_exhausted_check.blockSignals(True)
+        self.explain_exhausted_check.setChecked(
+            bool(self.cfg.get("show_explanation_when_attempts_exhausted", False))
+        )
+        self.explain_exhausted_check.blockSignals(False)
         self.service.set_points(self.points_spin.value())
         self.service.set_limits(
             self.max_attempts_spin.value(),
             self.max_minutes_spin.value(),
             self.shuffle_check.isChecked(),
             self.explain_check.isChecked(),
+            self.explain_exhausted_check.isChecked(),
         )
         self._update_limits_hint()
 
@@ -564,6 +651,14 @@ class MainWindow(QMainWindow):
         self._save_cfg()
         self.service.set_limits(show_explanation=bool(checked))
         self._set_status("已开启：考试结束后考生可查看题目解析" if checked else "已关闭：考试结束后不提供题目解析")
+
+    def _on_explain_exhausted_toggled(self, checked: bool) -> None:
+        self.cfg["show_explanation_when_attempts_exhausted"] = bool(checked)
+        self._save_cfg()
+        self.service.set_limits(show_explanation_when_attempts_exhausted=bool(checked))
+        self._set_status(
+            "已开启：次数用完后考生可查看题目解析" if checked else "已关闭：次数用完后不提供题目解析"
+        )
 
     def _check_timeouts(self) -> None:
         """定时器回调：把到期的会话标记结束并立即推送 exam_timeout。"""
@@ -638,6 +733,9 @@ class MainWindow(QMainWindow):
         self.file_combo.clear()
         for f in files:
             self.file_combo.addItem(_short_name(f), f)
+            # 显式写入列表项前景/背景色：不依赖平台调色板，避免深色主题下白底白字
+            self.file_combo.setItemData(files.index(f), QColor("#1f2d49"), Qt.ForegroundRole)
+            self.file_combo.setItemData(files.index(f), QColor("#ffffff"), Qt.BackgroundRole)
         if active:
             self.file_combo.setCurrentIndex(files.index(active))
         self.file_combo.blockSignals(False)
@@ -762,17 +860,11 @@ class MainWindow(QMainWindow):
                 self.bridge.send_json(target, payload)
         else:
             was_running = self.service.state.running
-            self.service.stop_exam()
+            stopped = self.service.stop_exam()
             if was_running:
                 # 主动通知所有已连接客户端，无需等它们下一次请求
-                self.bridge.broadcast_json(
-                    {
-                        "type": "exam_stopped",
-                        "message": EXAM_STOPPED,
-                        "show_explanation": self.explain_check.isChecked(),
-                        "running": False,
-                    }
-                )
+                for target, payload in stopped:
+                    self.bridge.send_json(target, payload)
             if not silent:
                 self.exam_hint.setText("考试已结束：不再下发题目数据。重新开始将清空本轮成绩与进度。")
         self._sync_exam_button()

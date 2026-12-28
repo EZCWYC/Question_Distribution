@@ -109,11 +109,12 @@ async function answerAll(cdp, total) {
   await waitFor(cdp, "document.readyState === 'complete' && !!document.getElementById('startBtn')", 15000, "页面加载");
   await waitFor(cdp, "document.getElementById('connStatus').classList.contains('online')", 15000, "连接服务端");
   const deadline1 = Date.now() + 5000;
-  while (!dialogs.some((d) => d.type === "alert" && d.message === "成功连接至服务端")) {
-    if (Date.now() > deadline1) throw new Error("没有收到握手弹窗");
+  while (!dialogs.some((d) => d.type === "prompt" && d.message === "你的名字是？")) {
+    if (Date.now() > deadline1) throw new Error("握手后没有立刻弹出姓名输入框");
     await sleep(80);
   }
-  log("握手弹窗 ok");
+  if (dialogs.some((d) => d.type === "alert")) throw new Error("不应再弹出连接成功提示");
+  log("握手后姓名输入框 ok");
 
   // 通知 Python 在服务端点击“开始考试”
   const startedRes = await fetch(startCallback, { method: "POST" });

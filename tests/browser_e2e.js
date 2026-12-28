@@ -96,25 +96,27 @@ async function waitFor(cdp, expr, timeoutMs, label) {
   // 记录页面发出的所有 WebSocket 消息，便于失败诊断
   await cdp.eval("(() => { const o = WebSocket.prototype.send; window.__sent = []; WebSocket.prototype.send = function (d) { try { window.__sent.push(String(d)); } catch (e) {} return o.apply(this, arguments); }; })()");
 
-  // 1) 自动连接 + 握手弹窗
+  // 1) 自动连接 + 握手后立刻弹出姓名输入框（不再弹“成功连接”提示）
   await waitFor(cdp, "document.readyState === 'complete' && !!document.getElementById('startBtn')", 15000, "页面加载");
   await waitFor(cdp, "document.getElementById('connStatus').classList.contains('online')", 15000, "连接服务端");
   const deadline1 = Date.now() + 5000;
-  while (!dialogs.some((d) => d.type === "alert" && d.message === "成功连接至服务端")) {
-    if (Date.now() > deadline1) throw new Error("没有收到“成功连接至服务端”的弹窗: " + JSON.stringify(dialogs));
+  while (!dialogs.some((d) => d.type === "prompt" && d.message === "你的名字是？")) {
+    if (Date.now() > deadline1) throw new Error("握手后没有立刻弹出姓名输入框: " + JSON.stringify(dialogs));
     await sleep(80);
   }
-  log("弹窗 1：成功连接至服务端  ok");
+  if (dialogs.some((d) => d.type === "alert")) {
+    throw new Error("不应再弹出连接成功提示: " + JSON.stringify(dialogs));
+  }
+  log("握手后立即弹出姓名输入框，无连接成功提示  ok");
   await sleep(200);
 
-  // 2) 点击开始答题 -> 姓名输入框 -> 未开始时显示“考试未开始”
+  // 2) 点击开始答题 -> 未开始时显示“考试未开始”
   await cdp.eval("document.getElementById('startBtn').click()");
   await waitFor(cdp, "document.getElementById('welcomeNotice').textContent.includes('考试未开始')", 5000, "考试未开始提示");
-  const promptDialog = dialogs.find((d) => d.type === "prompt");
-  if (!promptDialog || promptDialog.message !== "你的名字是？") {
-    throw new Error("姓名输入框不正确: " + JSON.stringify(dialogs));
+  if (dialogs.filter((d) => d.type === "prompt" && d.message === "你的名字是？").length !== 1) {
+    throw new Error("姓名输入框应只在握手后询问一次: " + JSON.stringify(dialogs));
   }
-  log("弹窗 2：你的名字是？  ok");
+  log("握手姓名输入框 ok");
   log("未开始考试时提示：考试未开始  ok");
 
   // 3) 通知编排进程（Python）在服务端点击“开始考试”，然后再次点击“开始答题”

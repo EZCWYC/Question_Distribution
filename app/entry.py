@@ -49,13 +49,14 @@ def main(argv: list[str] | None = None) -> int:
 
     from .config import load_config, save_config
     from .paths import data_dir, questions_dir
-    from .ui import APP_TITLE, MainWindow
+    from .ui import APP_TITLE, MainWindow, apply_light_theme
 
     _ensure_sample_questions()
 
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     qt = QApplication([sys.argv[0], *qt_args])
     qt.setApplicationName(APP_TITLE)
+    apply_light_theme(qt)
     qt.setFont(QFont("Microsoft YaHei UI", 9))
 
     # 首次启动：确保配置目录存在，并导入随程序提供的示例题库

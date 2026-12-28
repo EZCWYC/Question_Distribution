@@ -688,6 +688,125 @@ class ServiceTests(unittest.TestCase):
             {"id": 99, "answer": "x"}, {"id": 1, "answer": 123}, "bad"]})[0][1]
         self.assertEqual((res2["items"][0]["your_answer"], res2["items"][0]["correct"]), ("", False))
 
+    def test_explanation_when_attempts_exhausted_gates(self):
+        qs = [dict(SAMPLE[0], explanation="解析1"), dict(SAMPLE[1], explanation="解析2")]
+        svc = ExamService()
+        svc.set_limits(max_attempts_per_ip=1, show_explanation=False,
+                       show_explanation_when_attempts_exhausted=True)
+        svc.start_exam(qs, 5)
+        svc.client_connected("c1", "10.0.0.1")
+        # 次数尚未用完：新开关开启也拒绝，并给出明确提示
+        res = svc.handle("c1", "10.0.0.1", {"type": "get_explanation"})[0][1]
+        self.assertEqual(res["type"], "error")
+        self.assertIn("尚未用完", res["message"])
+        # 开始作答第 1 次（剩余 0 但作答中）：拒绝
+        ack = svc.handle("c1", "10.0.0.1", {"type": "set_name", "name": "张三"})[0][1]
+        self.assertEqual(ack["remaining_attempts"], 0)
+        self.assertFalse(ack["explanation_available"])
+        self.assertTrue(ack["show_explanation_when_attempts_exhausted"])
+        res = svc.handle("c1", "10.0.0.1", {"type": "get_explanation"})[0][1]
+        self.assertEqual(res["type"], "error")
+        self.assertIn("进行中", res["message"])
+        # 未交卷前任何入口都不可用
+        self.assertFalse(svc.handle("c1", "10.0.0.1", {"type": "get_limits"})[0][1]["explanation_available"])
+        # 交卷后考试仍在进行：新开关允许查看，答案以服务端记录为准
+        sub = svc.handle("c1", "10.0.0.1", {"type": "submit", "answers": [
+            {"id": 1, "answer": "Microsoft.UI.Xaml"}, {"id": 2, "answer": "<p>"}]})[0][1]
+        self.assertEqual(sub["type"], "result")
+        self.assertTrue(sub["running"])
+        self.assertTrue(sub["explanation_available"])
+        res = svc.handle("c1", "10.0.0.1", {"type": "get_explanation", "answers": []})[0][1]
+        self.assertEqual(res["type"], "explanation")
+        self.assertEqual(res["total"], 2)
+        first, second = res["items"]
+        self.assertEqual((first["index"], first["your_answer"], first["correct"], first["explanation"]),
+                         (1, "Microsoft.UI.Xaml", True, "解析1"))
+        self.assertEqual((second["correct"], second["answer"]), (False, "<a>"))
+        # 关闭新开关（旧开关保持关闭）：立即拒绝
+        svc.set_limits(show_explanation_when_attempts_exhausted=False)
+        res = svc.handle("c1", "10.0.0.1", {"type": "get_explanation"})[0][1]
+        self.assertEqual(res["type"], "error")
+        self.assertEqual(res["message"], "老师未开启解析")
+        self.assertFalse(svc.handle("c1", "10.0.0.1", {"type": "get_limits"})[0][1]["explanation_available"])
+        # 重新开启后，教师停止考试仍可查看
+        svc.set_limits(show_explanation_when_attempts_exhausted=True)
+        svc.stop_exam()
+        res = svc.handle("c1", "10.0.0.1", {"type": "get_explanation"})[0][1]
+        self.assertEqual(res["type"], "explanation")
+
+    def test_explanation_exhausted_only_when_limit_exhausted(self):
+        qs = [dict(SAMPLE[0], explanation="解析1")]
+        svc = ExamService()
+        svc.set_limits(max_attempts_per_ip=2, show_explanation_when_attempts_exhausted=True)
+        svc.start_exam(qs, 5)
+        svc.client_connected("c1", "10.0.0.1")
+        svc.handle("c1", "10.0.0.1", {"type": "set_name", "name": "张三"})
+        svc.handle("c1", "10.0.0.1", {"type": "submit", "answers": [{"id": 1, "answer": "Microsoft.UI.Xaml"}]})
+        # 已用 1 次，仍剩 1 次：新开关开启也不允许
+        limits = svc.handle("c1", "10.0.0.1", {"type": "get_limits"})[0][1]
+        self.assertEqual(limits["remaining_attempts"], 1)
+        self.assertFalse(limits["explanation_available"])
+        res = svc.handle("c1", "10.0.0.1", {"type": "get_explanation"})[0][1]
+        self.assertEqual(res["type"], "error")
+        self.assertIn("尚未用完", res["message"])
+        # 不限次数（limit=0）：remaining 为 None，不等于耗尽
+        svc.set_limits(max_attempts_per_ip=0)
+        limits = svc.handle("c1", "10.0.0.1", {"type": "get_limits"})[0][1]
+        self.assertIsNone(limits["remaining_attempts"])
+        self.assertFalse(limits["explanation_available"])
+        res = svc.handle("c1", "10.0.0.1", {"type": "get_explanation"})[0][1]
+        self.assertEqual(res["type"], "error")
+        self.assertIn("尚未用完", res["message"])
+        # 旧开关单独开启时保持原有语义：进行中拒绝、停止后允许
+        svc.set_limits(max_attempts_per_ip=2, show_explanation=True, show_explanation_when_attempts_exhausted=False)
+        res = svc.handle("c1", "10.0.0.1", {"type": "get_explanation"})[0][1]
+        self.assertEqual(res["type"], "error")
+        self.assertIn("进行中", res["message"])
+        fp = svc.handle("c1", "10.0.0.1", {"type": "get_explanation"})
+        self.assertEqual(len(fp), 1)
+        svc.stop_exam()
+        limits = svc.handle("c1", "10.0.0.1", {"type": "get_limits"})[0][1]
+        self.assertTrue(limits["explanation_available"])
+        self.assertEqual(svc.handle("c1", "10.0.0.1", {"type": "get_explanation"})[0][1]["type"], "explanation")
+
+    def test_explanation_exhausted_timeout_retest_reject_and_new_round(self):
+        qs = [dict(SAMPLE[0], explanation="解析1")]
+        svc = ExamService()
+        svc.set_limits(max_attempts_per_ip=1, max_exam_minutes=1,
+                       show_explanation_when_attempts_exhausted=True)
+        svc.start_exam(qs, 5)
+        svc.client_connected("c1", "10.0.0.1")
+        svc.handle("c1", "10.0.0.1", {"type": "set_name", "name": "张三"})
+        svc.handle("c1", "10.0.0.1", {"type": "get_question", "index": 1})
+        # 超时：会话被标记结束，考试仍在进行，允许查看解析
+        expired = svc.check_timeouts(now=svc.sessions["c1"].started_at + 61)
+        self.assertEqual(expired[0][1]["type"], "exam_timeout")
+        self.assertTrue(expired[0][1]["explanation_available"])
+        res = svc.handle("c1", "10.0.0.1", {"type": "get_explanation"})[0][1]
+        self.assertEqual(res["type"], "explanation")
+        self.assertFalse(res["items"][0]["correct"])
+        # 同一 IP 的另一条新会话（例如刷新后）已耗尽：直接可用，且不开始计时
+        svc.client_connected("c2", "10.0.0.1")
+        hs = svc.handle("c2", "10.0.0.1", {"type": "hello"})[0][1]
+        self.assertTrue(hs["explanation_available"])
+        self.assertEqual(hs["remaining_attempts"], 0)
+        self.assertFalse(svc.sessions["c2"].attempt_counted)
+        self.assertIsNone(svc.sessions["c2"].started_at)
+        self.assertEqual(svc.handle("c2", "10.0.0.1", {"type": "get_explanation"})[0][1]["type"], "explanation")
+        # 重测被拒的会话（attempt_counted=False, rejected=True）：允许查看
+        rej = svc.handle("c2", "10.0.0.1", {"type": "retest"})[0][1]
+        self.assertEqual(rej["type"], "error")
+        self.assertEqual(rej["code"], "retest_limit")
+        res = svc.handle("c2", "10.0.0.1", {"type": "get_explanation"})[0][1]
+        self.assertEqual(res["type"], "explanation")
+        # 教师停止考试时最后一次作答尚未交卷：running=False 后允许
+        svc.start_exam(qs, 5)
+        svc.handle("c2", "10.0.0.1", {"type": "set_name", "name": "李四"})
+        self.assertFalse(svc.handle("c2", "10.0.0.1", {"type": "get_limits"})[0][1]["explanation_available"])
+        svc.stop_exam()
+        self.assertTrue(svc.handle("c2", "10.0.0.1", {"type": "get_limits"})[0][1]["explanation_available"])
+        self.assertEqual(svc.handle("c2", "10.0.0.1", {"type": "get_explanation"})[0][1]["type"], "explanation")
+
 
 class ClientBuilderTests(unittest.TestCase):
     def test_generate_injects_ip_port_and_has_no_external_refs(self):
@@ -699,9 +818,9 @@ class ClientBuilderTests(unittest.TestCase):
             self.assertNotIn("__WS_URL__", html)
             self.assertNotIn("http://", html.split("<script>")[0])
             self.assertNotIn("https://", html.split("<script>")[0])
-            self.assertIn("成功连接至服务端", html)
+            self.assertNotIn("成功连接至服务端", html)
             self.assertIn("考试未开始", html)
-            self.assertIn('alert("成功连接至服务端")', html)
+            self.assertNotIn('alert("成功连接至服务端")', html)
             self.assertIn("prompt(\"你的名字是？\"", html)
             self.assertIn("测试结束", html)
             self.assertIn("提交答案", html)

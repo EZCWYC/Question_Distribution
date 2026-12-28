@@ -334,6 +334,8 @@
         <p>点击“开始答题”后，系统会询问你的姓名并下发第一道题目。</p>
         <div class="attempts hide" id="attemptsText">本轮剩余可测试次数：不限</div>
         <div class="last-score hide" id="lastScoreText">上一轮得分：<b id="lastScoreNum">0</b> 分</div>
+        <button class="explain-btn hide" id="welcomeExplainBtn" type="button">查看解析</button>
+        <div class="explain-hint" id="welcomeExplainHint"></div>
         <div class="rules">
           <div class="rule"><b>单选题</b>每题只有一个正确答案，请谨慎选择。</div>
           <div class="rule"><b>逐题作答</b>点击“下一题”后才会获取下一道题。</div>
@@ -449,6 +451,8 @@
     explainHint: document.getElementById("explainHint"),
     examExplainBtn: document.getElementById("examExplainBtn"),
     examExplainHint: document.getElementById("examExplainHint"),
+    welcomeExplainBtn: document.getElementById("welcomeExplainBtn"),
+    welcomeExplainHint: document.getElementById("welcomeExplainHint"),
     explainOverlay: document.getElementById("explainOverlay"),
     explainList: document.getElementById("explainList"),
     explainSub: document.getElementById("explainSub"),
@@ -484,6 +488,8 @@
     lastScore: null,         // 上一轮得分，用于主界面展示
     examEnded: false,        // 老师已结束本轮考试（结束消息后的主界面状态）
     showExplanation: false,  // 服务端是否开启“考试结束后查看解析”
+    showExplanationExhausted: false, // 服务端是否开启“次数用完后查看解析”
+    explanationAvailable: false,     // 服务端判定的当前会话是否可查看解析
     examRunning: false,      // 服务端考试是否正在进行中
     lastAnswers: [],         // 最近一轮的作答 [{id, answer}]，查看解析时上报
     askingExplanation: false,
@@ -607,6 +613,12 @@
     if (typeof msg.max_exam_minutes === "number") state.maxMinutes = msg.max_exam_minutes;
     if (typeof msg.running === "boolean") state.examRunning = msg.running;
     if (typeof msg.show_explanation === "boolean") state.showExplanation = msg.show_explanation;
+    if (typeof msg.show_explanation_when_attempts_exhausted === "boolean") {
+      state.showExplanationExhausted = msg.show_explanation_when_attempts_exhausted;
+    }
+    if (typeof msg.explanation_available === "boolean") {
+      state.explanationAvailable = msg.explanation_available;
+    }
     if (msg.remaining_seconds === null) {
       state.deadlineAt = null;
     } else if (typeof msg.remaining_seconds === "number") {
@@ -617,14 +629,17 @@
     renderLeftTime();
     renderAttempts();
   }
-  // 服务端开启解析且本轮考试已结束（非进行中）时，显示“查看解析”入口
+  // 服务端判定当前会话可查看解析时，在欢迎页 / 结果页 / 强制结束页显示入口
   function renderExplainEntry() {
-    var show = state.showExplanation && state.examRunning === false;
+    var answering = state.started && !state.finished;
+    var show = !!state.explanationAvailable && !answering;
     els.explainBtn.classList.toggle("hide", !show);
     els.examExplainBtn.classList.toggle("hide", !show);
+    els.welcomeExplainBtn.classList.toggle("hide", !show);
     if (!show) {
       els.explainHint.textContent = "";
       els.examExplainHint.textContent = "";
+      els.welcomeExplainHint.textContent = "";
     }
   }
   function startTimer() {
@@ -716,6 +731,7 @@
         setConn("online", "已连接服务端");
         setWaiting(false);
         // 同一 IP 本场考试已填过姓名：直接沿用，不再重复询问
+        var serverKnowsName = !!msg.name;
         if (msg.name) {
           state.serverName = msg.name;
           state.name = msg.name;
@@ -724,9 +740,18 @@
         applyLimits(msg);
         // 次数用完时“开始答题”保持置灰（applyLimits 会处理）
         els.startBtn.disabled = state.started || (state.remainingAttempts != null && state.remainingAttempts <= 0);
+        // 首次连接且服务端没有该 IP 的姓名记录：立刻弹框询问姓名（不再弹“成功连接”提示）。
+        // 这里只记住姓名、不回发 set_name：服务端收到带 new_attempt 的 set_name 才会开始计数计时，
+        // 真正开始测试要等考生点击“开始答题”。
         if (!state.everHandshaken) {
           state.everHandshaken = true;
-          window.alert("成功连接至服务端");
+          if (!serverKnowsName && !state.name) {
+            var initialName = askName();
+            if (initialName !== null) {
+              state.name = initialName;
+              els.nameText.textContent = initialName;
+            }
+          }
         }
         // 若重连前已开始答题，刷新姓名
         if (state.started && state.name) {
@@ -864,6 +889,7 @@
     els.examTitle.textContent = title;
     els.examDetail.textContent = detail;
     els.examOverlay.classList.add("show");
+    renderExplainEntry();
     renderAttempts();
   }
 
@@ -873,7 +899,9 @@
     // 解析请求失败：把原因显示在“查看解析”按钮下方
     if (state.askingExplanation) {
       state.askingExplanation = false;
-      var hintEl = els.examOverlay.classList.contains("show") ? els.examExplainHint : els.explainHint;
+      var hintEl = els.examOverlay.classList.contains("show") ? els.examExplainHint
+        : els.resultOverlay.classList.contains("show") ? els.explainHint
+        : els.welcomeExplainHint;
       hintEl.textContent = message || "暂时无法查看解析。";
       return;
     }
@@ -951,6 +979,8 @@
     els.nextBtn.className = "btn-primary";
     els.startBtn.disabled = !state.connected || state.waiting;
     showNotice(els.welcomeNotice, message === "考试未开始" ? "考试未开始，请等待老师开始考试后重试。" : message, "");
+    renderAttempts();
+    renderExplainEntry();
   }
 
   // ---------- 答题交互 ----------
@@ -998,6 +1028,7 @@
     send({ type: "set_name", name: name, new_attempt: true });
     send({ type: "get_count" });
     renderLeftTime();
+    renderExplainEntry();
   }
 
   function beginExam() {
@@ -1165,6 +1196,7 @@
       (msg.points_per_question != null ? msg.points_per_question : "-") + " 分 · 用时 " +
       formatTime(Number(msg.elapsed_ms) || state.elapsedMs);
     els.resultOverlay.classList.add("show");
+    renderExplainEntry();
     setConn("online", "测试已结束");
     renderAttempts();
   }
@@ -1172,7 +1204,9 @@
   // 点击“查看解析”：请服务端校验并下发题目、正确答案与解析
   function requestExplanation() {
     if (state.waiting) return;
-    var hintEl = els.examOverlay.classList.contains("show") ? els.examExplainHint : els.explainHint;
+    var hintEl = els.examOverlay.classList.contains("show") ? els.examExplainHint
+      : els.resultOverlay.classList.contains("show") ? els.explainHint
+      : els.welcomeExplainHint;
     state.waiting = true;
     state.askingExplanation = true;
     hintEl.textContent = "正在加载解析…";
@@ -1188,6 +1222,7 @@
     state.askingExplanation = false;
     els.explainHint.textContent = "";
     els.examExplainHint.textContent = "";
+    els.welcomeExplainHint.textContent = "";
     var items = Array.isArray(msg.items) ? msg.items : [];
     els.explainSub.textContent = "共 " + items.length + " 题：绿色表示答对，红色表示答错。";
     els.explainList.innerHTML = "";
@@ -1232,6 +1267,7 @@
   });
   els.explainBtn.addEventListener("click", requestExplanation);
   els.examExplainBtn.addEventListener("click", requestExplanation);
+  els.welcomeExplainBtn.addEventListener("click", requestExplanation);
   els.explainCloseBtn.addEventListener("click", function () {
     els.explainOverlay.classList.remove("show");
   });

@@ -20,7 +20,7 @@ if str(ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QStackedWidget, QSpinBox
 from websockets.sync.client import connect
 
@@ -306,6 +306,39 @@ class UiFeatureTests(unittest.TestCase):
         self.assertFalse(win.service.state.show_explanation)
         self.assertFalse(load_config(self.cfg_path)["show_explanation_after_exam"])
 
+    # ---- 次数用完后查看解析：复选框、配置与服务端同步 ----
+    def test_explain_exhausted_toggle_syncs_config_and_service(self):
+        win = self.win
+        self.assertFalse(win.explain_exhausted_check.isChecked())
+        self.assertFalse(win.service.state.show_explanation_when_attempts_exhausted)
+        win.explain_exhausted_check.setChecked(True)
+        self.assertTrue(win.service.state.show_explanation_when_attempts_exhausted)
+        self.assertTrue(load_config(self.cfg_path)["show_explanation_when_attempts_exhausted"])
+        # 旧开关保持关闭
+        self.assertFalse(win.service.state.show_explanation)
+        win.service.client_connected("x", "1.1.1.1")
+        msg = win.service.handle("x", "1.1.1.1", {"type": "hello"})[0][1]
+        self.assertTrue(msg["show_explanation_when_attempts_exhausted"])
+        self.assertIn("explanation_available", msg)
+        win.explain_exhausted_check.setChecked(False)
+        self.assertFalse(win.service.state.show_explanation_when_attempts_exhausted)
+        self.assertFalse(load_config(self.cfg_path)["show_explanation_when_attempts_exhausted"])
+
+    def test_explain_exhausted_config_loaded_on_startup(self):
+        self.cfg_path.write_text(json.dumps({
+            "lan_ip": "127.0.0.1", "port": self.port, "points_per_question": 5,
+            "files": [], "active_file": "", "initialized": True,
+            "show_explanation_when_attempts_exhausted": True,
+        }, ensure_ascii=False), encoding="utf-8")
+        win2 = MainWindow(config_path=self.cfg_path, auto_start=False)
+        try:
+            self.assertTrue(win2.explain_exhausted_check.isChecked())
+            self.assertTrue(win2.service.state.show_explanation_when_attempts_exhausted)
+        finally:
+            win2.bridge.stop()
+            win2.close()
+            win2.deleteLater()
+
     # ---- 停止考试：已连接客户端无需请求即可立即收到 exam_stopped ----
     def test_exam_stopped_is_pushed_immediately(self):
         errors: list[BaseException] = []
@@ -329,6 +362,8 @@ class UiFeatureTests(unittest.TestCase):
                     pushed = self._recv_type(ws, "exam_stopped")
                     assert pushed["type"] == "exam_stopped" and pushed["message"] == "考试已停止", pushed
                     assert pushed.get("show_explanation") is False and pushed.get("running") is False, pushed
+                    assert pushed.get("show_explanation_when_attempts_exhausted") is False, pushed
+                    assert pushed.get("explanation_available") is False, pushed
                     log.append("pushed exam_stopped immediately")
 
                     # 停止后请求仍被拦截
@@ -441,6 +476,94 @@ class UiFeatureTests(unittest.TestCase):
         self._run_worker(worker)
         if errors:
             raise errors[0]
+
+
+class ThemeAndFontTests(unittest.TestCase):
+    """浅色固定配色、下拉列表可读性、标准粗体字重回归（防止深色模式白底白字）。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.qt = QApplication.instance() or QApplication([sys.argv[0]])
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg_path = Path(self.tmp.name) / "config.json"
+        qdir = ROOT / "questions"
+        files = [str((qdir / n).resolve()) for n in ("信息技术基础(样例题目).json", "网络与安全(样例题目).json")]
+        self.cfg_path.write_text(json.dumps({
+            "lan_ip": "127.0.0.1", "port": 7891, "points_per_question": 1,
+            "shuffle_questions": True, "show_explanation_after_exam": True,
+            "files": files, "active_file": files[0], "initialized": True,
+        }, ensure_ascii=False), encoding="utf-8")
+        self.windows: list[MainWindow] = []
+
+    def tearDown(self):
+        for win in self.windows:
+            win.bridge.stop()
+            win.close()
+            win.deleteLater()
+        self.qt.processEvents()
+        self.tmp.cleanup()
+
+    def _new_window(self) -> MainWindow:
+        win = MainWindow(config_path=self.cfg_path, auto_start=False)
+        self.windows.append(win)
+        return win
+
+    def test_forced_light_theme_keeps_combo_items_and_checks_readable(self):
+        from PySide6.QtGui import QColor, QFont, QPalette
+
+        # 模拟 Windows 深色模式给应用注入的深色原生调色板（白字 + 黑底）
+        dark = self.qt.palette()
+        for role in (QPalette.WindowText, QPalette.Text, QPalette.ButtonText, QPalette.ToolTipText):
+            dark.setColor(role, QColor("#ffffff"))
+        for role in (QPalette.Base, QPalette.Window, QPalette.Button, QPalette.ToolTipBase):
+            dark.setColor(role, QColor("#000000"))
+        self.qt.setPalette(dark)
+        self.qt.setFont(QFont("Microsoft YaHei UI", 9))
+        win = self._new_window()
+
+        pal = self.qt.palette()
+        self.assertEqual(pal.color(QPalette.Text), QColor("#1f2d49"))
+        self.assertEqual(pal.color(QPalette.ButtonText), QColor("#1f2d49"))
+        self.assertEqual(pal.color(QPalette.WindowText), QColor("#000000"))
+        self.assertEqual(pal.color(QPalette.Base), QColor("#ffffff"))
+        self.assertEqual(pal.color(QPalette.Window), QColor("#f3f6fb"))
+        self.assertEqual(pal.color(QPalette.Disabled, QPalette.Text), QColor("#94a3b8"))
+
+        # 两个题库都在下拉列表里，且每项都有明确的前景/背景色
+        combo = win.file_combo
+        self.assertEqual(combo.count(), 2)
+        self.assertEqual(combo.currentText(), "信息技术基础(样例题目).json")
+        for row in range(combo.count()):
+            self.assertTrue(combo.itemText(row).endswith(".json"))
+            self.assertEqual(combo.itemData(row, Qt.ForegroundRole), QColor("#1f2d49"))
+            self.assertEqual(combo.itemData(row, Qt.BackgroundRole), QColor("#ffffff"))
+            self.assertEqual(combo.model().index(row, 0).data(Qt.ForegroundRole), QColor("#1f2d49"))
+            self.assertEqual(combo.model().index(row, 0).data(Qt.BackgroundRole), QColor("#ffffff"))
+        self.assertEqual(combo.palette().color(QPalette.ButtonText), QColor("#1f2d49"))
+        self.assertEqual(combo.view().palette().color(QPalette.Base), QColor("#ffffff"))
+        self.assertEqual(win.shuffle_check.palette().color(QPalette.WindowText), QColor("#1f2d49"))
+
+    def test_section_titles_use_standard_bold_weight(self):
+        import re
+        from PySide6.QtGui import QFont
+        from PySide6.QtWidgets import QGroupBox
+
+        import app.ui as ui_module
+        weights = set(re.findall(r"font-weight:\s*(\d+)", ui_module.STYLE))
+        self.assertTrue(weights)
+        self.assertLessEqual(weights, {"700"})  # 只使用常规 400 与标准粗体 700，不出现 600/800 等非标准字重
+        win = self._new_window()
+        groups = {g.title(): g for g in win.findChildren(QGroupBox)}
+        for title in ("出题顺序", "题目解析", "考试限制", "题库管理"):
+            self.assertIn(title, groups)
+            font = groups[title].font()
+            # 控件实际请求标准 Bold(700)：在装有雅黑等字体的机器上可精确匹配到粗体字形。
+            # 不断言 QFontInfo：offscreen 测试平台没有字体目录，无法解析实际字体。
+            self.assertEqual(font.weight(), QFont.Weight.Bold, title)
+            self.assertTrue(font.bold(), title)
+            self.assertGreaterEqual(font.weight(), 700, title)
 
 
 if __name__ == "__main__":

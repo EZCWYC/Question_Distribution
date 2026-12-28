@@ -71,6 +71,7 @@ class ExamState:
     max_exam_minutes: int = 0      # 单次考试最长分钟数，0 表示不限
     shuffle_questions: bool = False  # 是否给每位考生打乱出题顺序
     show_explanation: bool = False   # 考试结束后是否允许考生查看解析
+    show_explanation_when_attempts_exhausted: bool = False  # 次数用完后是否允许查看解析
 
     @property
     def total(self) -> int:
@@ -125,6 +126,7 @@ class ExamService:
         max_exam_minutes: int | None = None,
         shuffle_questions: bool | None = None,
         show_explanation: bool | None = None,
+        show_explanation_when_attempts_exhausted: bool | None = None,
     ) -> None:
         """更新限制配置；0 表示不限。"""
         if max_attempts_per_ip is not None:
@@ -135,6 +137,10 @@ class ExamService:
             self.state.shuffle_questions = bool(shuffle_questions)
         if show_explanation is not None:
             self.state.show_explanation = bool(show_explanation)
+        if show_explanation_when_attempts_exhausted is not None:
+            self.state.show_explanation_when_attempts_exhausted = bool(
+                show_explanation_when_attempts_exhausted
+            )
 
     def start_exam(self, questions: list[dict[str, Any]], points_per_question: int) -> None:
         """开始一场新考试：清空上一轮成绩与进度，状态置为进行中。"""
@@ -337,7 +343,33 @@ class ExamService:
             "finished": s.finished,
             "running": self.state.running,
             "show_explanation": self.state.show_explanation,
+            "show_explanation_when_attempts_exhausted": self.state.show_explanation_when_attempts_exhausted,
+            "explanation_available": self._explanation_allowed(s),
         }
+
+    def _is_answering(self, s: ClientSession) -> bool:
+        """该会话是否正在作答中（已计入次数且尚未交卷/超时/被拒）。"""
+        return (
+            self.state.running
+            and s.attempt_counted
+            and not s.finished
+            and not s.timed_out
+            and not s.rejected
+        )
+
+    def _explanation_allowed(self, s: ClientSession) -> bool:
+        """统一判定该会话当前是否允许查看解析。"""
+        # 旧开关：考试结束（未进行）后允许
+        if self.state.show_explanation and not self.state.running:
+            return True
+        # 新开关：尝试次数用完后且不在作答中，即使考试仍在进行也允许
+        if (
+            self.state.show_explanation_when_attempts_exhausted
+            and self.remaining_attempts(s.ip) == 0
+            and not self._is_answering(s)
+        ):
+            return True
+        return False
 
     def _limits_message(self, s: ClientSession, now: float) -> dict[str, Any]:
         payload = {"type": "limits"}
@@ -614,10 +646,18 @@ class ExamService:
 
     def _explanation(self, s: ClientSession, message: dict[str, Any]) -> dict[str, Any]:
         """考试结束后查看解析：题目、考生答案、正确答案与解析。"""
-        if not self.state.show_explanation:
+        if not self._explanation_allowed(s):
+            if not self.state.show_explanation and not self.state.show_explanation_when_attempts_exhausted:
+                return self._error("老师未开启解析")
+            if (
+                self.state.show_explanation_when_attempts_exhausted
+                and self.remaining_attempts(s.ip) != 0
+                and not (self.state.show_explanation and not self.state.running)
+            ):
+                return self._error("测试次数尚未用完，暂不能查看解析")
+            if self.state.running:
+                return self._error("考试进行中，结束后才能查看解析")
             return self._error("老师未开启解析")
-        if self.state.running:
-            return self._error("考试进行中，结束后才能查看解析")
         # 以服务端记录的已提交答案为权威；未交卷/超时的会话则采用客户端随请求上报的作答
         answered: dict[Any, str] = {}
         raw = message.get("answers")

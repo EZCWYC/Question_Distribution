@@ -1,5 +1,7 @@
 # 信息技术测试 · 题目分发系统
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 局域网内的在线测试系统：**服务端**是 PySide6（Qt）桌面程序，**客户端**是单个 HTML 文件（纯离线、内联 CSS/JS、无任何外部依赖），学生用浏览器打开即可答题。
 
 ## 目录结构
@@ -18,6 +20,7 @@ Question_Distribution/
 │  ├─ netinfo.py             扫描本机内网 IP
 │  ├─ config.py / paths.py   配置读写与路径解析
 ├─ questions/                示例题库（JSON，文件名带“(样例题目)”标记）
+├─ LICENSE                   开源许可协议（MITNC-1.0）
 ├─ generated/                生成的客户端 HTML 输出目录
 ├─ data/config.json          运行配置（自动创建）
 ├─ dist/                      打包产物（不纳入版本控制，由 build.bat 生成）
@@ -26,8 +29,9 @@ Question_Distribution/
 
 ## 运行服务端
 
+在项目根目录打开终端（PowerShell / CMD 均可），执行：
+
 ```powershell
-cd D:\桌面\Question_Distribution
 python app.py
 ```
 
@@ -48,6 +52,7 @@ python app.py
       - **打乱出题顺序**（`shuffle_questions`，默认关闭）：开启后每位考生拿到同一批题目的**不同顺序**（同一 IP 的每次重测也重新洗牌），避免抄袭。客户端显示的题号仍是 **第 1 / N 题** 递增，不会暴露题目的原始 `id`；交卷时按题目 `id` 计分，与顺序无关。
     - **题目解析**：
       - **考试结束后允许查看解析**（`show_explanation_after_exam`，默认关闭）：开启后，教师在“结束考试/停止考试”之后，客户端结果页与“考试已停止”提示层会出现 **查看解析** 按钮，可查看每题的题干、自己的答案正误、正确答案与题目解析；考试进行中或开关关闭时服务端拒绝该请求并提示原因。
+      - **允许考试尝试次数用完后查看解析**（`show_explanation_when_attempts_exhausted`，默认关闭）：开启后，同一 IP 的测试次数在上限用尽（`remaining_attempts == 0`；上限为 0 不限制时不算用尽）且该考生当前已交卷/超时结束/被拒绝/考试已停止（即不在作答中）时即可查看解析，**无需等教师停止考试**；正在作答最后一次期间入口隐藏且服务端拒绝。两个解析开关为“或”关系：任一满足即可查看。都未开启提示“老师未开启解析”；新开关开启但次数未用完提示“测试次数尚未用完，暂不能查看解析”；考试进行中且未满足次数用尽条件提示“考试进行中，结束后才能查看解析”。
     - 修改任一设置后立即保存到 `data/config.json` 并同步到当前服务，无需重启监听。
 - 所有数值输入框（每题分数、监听端口、限制次数/分钟）均不显示上下箭头，可直接键入数值。
 - 可选参数：`python app.py --port 9000`（本次使用指定端口）；`--no-autostart` 不自动监听。
@@ -75,9 +80,9 @@ python app.py
 
 ## 客户端交互
 
-1. 打开 HTML 后自动连接 `ws://<服务端IP>:<端口>`（地址已注入文件），发送 `hello`；收到 `handshake` 后弹出 **“成功连接至服务端”**。
-2. 点击 **开始答题**：弹出 **“你的名字是？”** 输入框并把姓名发给服务端；从这一刻起客户端开始计时（服务端也以这次 `set_name` 作为本轮开始时刻，计入 IP 测试次数）。随后请求总题数并显示“共 N 题”；请求第 1 题并显示“第 1 / N 题”。若此时服务端尚未开始考试，页面提示“考试未开始，请等待老师开始考试后重试”，可稍后重新点击“开始答题”。
-   - **同一场考试内同一 IP 只问一次姓名**：姓名提交后服务端会记住该 IP，刷新页面/断线重连或点击“重新测试”时直接沿用，不再弹出输入框（仍可用“修改姓名”按钮手动改）。
+1. 打开 HTML 后自动连接 `ws://<服务端IP>:<端口>`（地址已注入文件），发送 `hello`；收到 `handshake` 后**立刻弹出“你的名字是？”输入框**（连接成功不再弹提示框）。若该 IP 在本场考试中已填过姓名，服务端会在 `handshake.name` 中带回，客户端直接沿用、不再询问。
+2. 点击 **开始答题**：若尚未填过姓名则弹出 **“你的名字是？”** 输入框（已填过则不再询问），随后把姓名与 `new_attempt: true` 一起发给服务端；从这一刻起客户端开始计时（服务端也以这次 `set_name` 作为本轮开始时刻，计入 IP 测试次数）。随后请求总题数并显示“共 N 题”；请求第 1 题并显示“第 1 / N 题”。若此时服务端尚未开始考试，页面提示“考试未开始，请等待老师开始考试后重试”，可稍后重新点击“开始答题”。
+   - **同一场考试内同一 IP 只问一次姓名**：首次握手时询问一次，之后刷新页面/断线重连或点击“重新测试”时直接沿用，不再弹出输入框（仍可用“修改姓名”按钮手动改）。
    - 欢迎页会显示 **本轮剩余可测试次数**（不限制时不显示）；答题过程中顶部显示 **本次为第 N 次测试**，并显示 **剩余 mm:ss** 倒计时（不限制时长时不显示）。
 3. 选中选项后点击 **下一题** 才请求下一题（单次只取 1 题）；到达最后一题时按钮变为 **提交答案**。
 4. 点击 **提交答案** 后一次性发送所有题目编号和答案，最后一个 JSON 数据附带 `name`、`ip`、`elapsed_ms`、`elapsed_seconds`、`submitted_at` 等。
@@ -85,10 +90,10 @@ python app.py
    - 结果页新增 **重新测试** 按钮，并在按钮下方显示本轮还可重测的次数；点击后无需再次输入姓名即可重新开始一次新的测试，次数用完后按钮变灰并提示“本轮测试次数已用完”。
    - 结果页还有一个 **返回主界面** 按钮：关闭结果层回到欢迎页，主界面会显示 **上一轮得分：N 分**，同时展示当前剩余次数或“考试已结束”。
 6. 服务端点击 **停止考试** 时，所有在线客户端**立即**收到 `exam_stopped`（带最新剩余次数等状态）并弹出“考试已停止”提示层；点 **返回主界面** 回到欢迎页后，主界面上的次数提示位会显示 **“考试已结束”**（而不是“本轮可测试次数已用完”），等老师重新开始后自动恢复可开始状态。若考生已提交结束，则只同步主界面状态，不打断结果页。
-   - **查看解析**：教师开启“考试结束后允许查看解析”并点击“结束考试/停止考试”后，结果页与“考试已停止”提示层会出现 **查看解析** 按钮；点击后弹出解析面板，按题号逐题显示题干、**你的答案**、**正确答案**、**题目解析**，并用绿色/红色标出答对/答错。
+   - **查看解析**：教师开启“考试结束后允许查看解析”并点击“结束考试/停止考试”后，结果页与“考试已停止”提示层会出现 **查看解析** 按钮；开启“允许考试尝试次数用完后查看解析”且次数用尽、考生交卷（或超时结束）后，即使考试仍在进行，结果页也会出现 **查看解析** 按钮；关闭结果层回到欢迎页或刷新页面后，欢迎页同样显示 **查看解析** 入口（次数用尽时“开始答题”保持置灰、不自动答题计时）。点击后弹出解析面板，按题号逐题显示题干、**你的答案**、**正确答案**、**题目解析**，并用绿色/红色标出答对/答错。最后一场作答进行中（尚未交卷）时所有解析入口隐藏，服务端同样拒绝。
 7. 超过单次最长测试时间时，客户端立即收到 `exam_timeout` 并弹出“考试时间已到”提示层，计时停止、作答被禁止；提示层同样提供 **重新测试** 与 **返回主界面** 按钮。**只要本轮还有剩余次数，超时后依然可以重新测试**（服务端会清掉超时结束状态并重新计时）。
 8. 同一 IP 达到重测次数上限时，服务端返回 `code: "retest_limit"` 的错误，客户端回到欢迎页并明确显示次数上限原因，**同时把“开始答题”置灰**（重新打开页面也会在握手阶段直接置灰）：点了既不会进入题目，服务端也不会为它计时。老师重新开始新一轮时服务端会主动推送 `exam_started`，客户端自动恢复可点状态。
-9. 断线会自动重连；重连后不会重复弹出握手提示。
+9. 断线会自动重连；重连后不会重复弹出姓名输入框，也不再弹连接成功提示。
 
 ## WebSocket 协议（JSON 文本）
 
@@ -97,8 +102,8 @@ python app.py
 | C→S | `hello` | 连接后立即发送 |
 | S→C | `handshake` | `{type, message, client_ip, name, ...限制字段}`；`name` 为该 IP 在本场考试中已填过的姓名（无则为空串） |
 | C→S | `get_limits` | 查询剩余次数与剩余时间，返回 `limits` |
-| S→C | `limits` | `{type:"limits", max_attempts, used_attempts, remaining_attempts, max_exam_minutes, remaining_seconds, timed_out, finished, running, show_explanation}` |
-| C→S | `get_explanation` | `{type:"get_explanation", answers?:[{id, answer}]}`；查看题目解析。未开启返回错误；考试进行中返回错误；仅考试结束（教师点“停止考试”）后可查看。已交卷的会话以服务端记录为准，未交卷的会话采用本次上报的答案 |
+| S→C | `limits` | `{type:"limits", max_attempts, used_attempts, remaining_attempts, max_exam_minutes, remaining_seconds, timed_out, finished, running, show_explanation, show_explanation_when_attempts_exhausted, explanation_available}` |
+| C→S | `get_explanation` | `{type:"get_explanation", answers?:[{id, answer}]}`；查看题目解析。旧开关 `show_explanation` 开启且考试未进行，或新开关 `show_explanation_when_attempts_exhausted` 开启、次数已用尽且不在作答中（含考试进行中已交卷/超时/被拒）时允许；否则返回对应错误文案。已交卷的会话以服务端记录为准，未交卷的会话采用本次上报的答案 |
 | S→C | `explanation` | `{type:"explanation", total, items:[{id, index, question, options, your_answer, answer, explanation, correct}]}`；`index` 从 1 递增，`correct` 表示考生答案是否与正确答案一致 |
 | C→S | `retest` | 同一连接重新测试；未开始考试返回“考试未开始”，次数用完返回 `code:"retest_limit"` |
 | S→C | `retest_ack` | `{type:"retest_ack", name, total, ...限制字段}`，客户端据此直接进入新一轮答题 |
@@ -116,9 +121,17 @@ python app.py
 | S→C | `exam_started` | `{type:"exam_started", message:"考试已开始", name, ...限制字段}`；老师点击“开始考试”时推送给在线客户端，用于恢复被置灰的“开始答题”并刷新剩余次数 |
 | S→C | `error` | `{type:"error", message}`；达到同一 IP 重测上限时额外带 `code:"retest_limit"` |
 
-限制字段：`max_attempts`（0=不限）、`used_attempts`、`remaining_attempts`（`null`=不限）、`max_exam_minutes`（0=不限）、`remaining_seconds`（`null`=不限）、`timed_out`、`finished`、`running`、`show_explanation`（是否允许在考试结束后查看解析）。客户端只用 `remaining_seconds` 显示倒计时，实际结束仍由服务端判定并主动推送。
+限制字段：`max_attempts`（0=不限）、`used_attempts`、`remaining_attempts`（`null`=不限）、`max_exam_minutes`（0=不限）、`remaining_seconds`（`null`=不限）、`timed_out`、`finished`、`running`、`show_explanation`（是否允许在考试结束后查看解析）、`show_explanation_when_attempts_exhausted`（是否允许次数用完后查看解析）、`explanation_available`（服务端按当前会话实时判定的“现在可否查看解析”，各响应携带上述限制字段的载荷均含这三项）。客户端只用 `remaining_seconds` 显示倒计时，实际结束仍由服务端判定并主动推送。
 
 计分：`score = 正确题数 × 每题分数`，答案精确匹配；`answers` 必须恰好覆盖全部题目且 id 不重复；重复提交会被拒绝。超时结束的考试分数为 0。
+
+## 开源许可
+
+本项目采用 **MIT + NO CLAUDE License（`MITNC-1.0`）**，完整条款见根目录 [`LICENSE`](LICENSE)（SPDX 标识：`LicenseRef-MITNC-1.0`）。
+
+- 对绝大多数使用者：与 MIT 协议等价，可自由使用、复制、修改、合并、发布、分发、再许可和销售，仅需保留版权声明与许可声明。
+- 限制条款：明确排除 Anthropic, PBC 及其关联方、代表其行事的个人/代理，以及受其运营或控制的爬虫、训练/评估管线、模型、产品与内部研究模型；上述主体不获得本作品的任何许可或权利，其复制、抓取、索引、摄取、训练（预训练/后训练/微调/强化学习/蒸馏）、评测、修改、分发等行为均被保留权利。
+- 本项目在 MITNC-1.0 基础上发布，原始协议来自 [the-shop/mitnc](https://github.com/the-shop/mitnc)，`LICENSE` 中版权行已替换为本项目作者。
 
 ## 打包（单文件 exe）
 
@@ -147,4 +160,6 @@ python -m unittest discover -s tests -v     # 核心逻辑 + Qt 真实 WebSocket
 - `tests/browser_order_and_exhaust_e2e.js`（同一文件中的 `test_real_browser_shuffle_and_exhausted_restart`）：真实浏览器验证打乱出题顺序（题号仍 1..N 递增、题目内容顺序改变），以及次数用完后刷新页面“开始答题”置灰、无倒计时、等待后仍不进入答题。
 - `tests/browser_back_and_end_e2e.js`（`test_real_browser_back_button_and_exam_end`）：真实浏览器验证结果页“返回主界面”、主界面显示“上一轮得分：N 分”、老师结束考试后主界面显示“考试已结束”、重新开始后恢复可开始。
 - `tests/browser_timeout_retest_e2e.js`（`test_real_browser_timeout_then_retest`）：真实浏览器验证超时提示层的“重新测试/返回主界面”按钮，以及超时后仍可重新测试并重新计时。
+- `tests/browser_explanation_e2e.js`（`test_real_browser_explanation_after_exam`）：真实浏览器验证旧开关“考试结束后允许查看解析”：进行中入口隐藏，停止考试后入口出现，解析面板含题号、你的答案、正确答案与题目解析。
+- `tests/browser_explanation_exhausted_e2e.js`（`test_real_browser_explanation_when_attempts_exhausted`）：真实浏览器验证新开关“尝试次数用完后查看解析”：次数未用完入口隐藏；最后一场作答中隐藏；交卷后教师未停考结果页即可查看；返回欢迎页与刷新页面后入口仍可用且开始按钮置灰、不自动答题计时。
 - `tests/browser_explanation_e2e.js`（`test_real_browser_explanation_after_exam`）：开启“考试结束后允许查看解析”后，真实浏览器验证考试进行中不显示“查看解析”、教师结束考试后入口出现、解析面板逐题显示题干/你的答案/正确答案/题目解析并可关闭。

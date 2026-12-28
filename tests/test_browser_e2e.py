@@ -376,6 +376,35 @@ class BrowserE2ETests(unittest.TestCase):
         self.assertTrue(s.finished)
         self.assertEqual(s.score, EXPECTED_SCORE)
 
+    def test_real_browser_explanation_when_attempts_exhausted(self):
+        """次数用完且最后作答已提交：教师未停考也能在结果页/欢迎页/刷新后查看解析，作答中隐藏。"""
+        events, urls = self._run_callback_server({"/start": "start"})
+        self.win.max_attempts_spin.setValue(1)
+        self.assertFalse(self.win.explain_check.isChecked())
+        self.win.explain_exhausted_check.setChecked(True)
+        cdp_port = self._launch_edge()
+        self._run_node_script(
+            "browser_explanation_exhausted_e2e.js",
+            [str(cdp_port), self.html_path.as_uri(), "张三", "5", urls["start"]],
+            events,
+            {"start": lambda: self.win.btn_exam.click()},
+        )
+        # 脚本结束时教师尚未停考：服务端仍在进行中，最后一次已交卷且次数已用完
+        self.assertTrue(self.win.service.state.running)
+        self.assertEqual(self.win.service.ip_attempts.get("127.0.0.1"), 1)
+        self.assertEqual(self.win.service.remaining_attempts("127.0.0.1"), 0)
+        # 刷新页面会新建会话（旧会话已交卷，不继承进度）：原始作答会话应已交卷且计满次数
+        finished = [s for s in self.win.service.sessions.values() if s.finished]
+        self.assertEqual(len(finished), 1)
+        s = finished[0]
+        self.assertTrue(s.attempt_counted)
+        self.assertEqual(s.score, EXPECTED_SCORE)
+        self.assertEqual(s.name, "张三")
+        self.assertFalse(self.win.service.state.show_explanation)
+        self.assertTrue(self.win.service.state.show_explanation_when_attempts_exhausted)
+        # 正常收尾：主线程停止考试
+        self.win.btn_exam.click()
+
     def test_real_browser_shuffle_and_exhausted_restart(self):
         """打乱出题顺序（题号仍 1..N 递增）+ 次数用完后重开客户端不再计时。"""
         events: dict = {}
