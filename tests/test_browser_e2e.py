@@ -321,6 +321,21 @@ class BrowserE2ETests(unittest.TestCase):
             self.qt.processEvents()
             time.sleep(0.01)
 
+    def test_real_browser_last_score_after_reopen(self):
+        """回归：完成测试后重新打开客户端，欢迎页仍显示“上一轮得分：N 分”（由服务端握手回传）。"""
+        events, urls = self._run_callback_server({"/start": "start", "/stop": "stop"})
+        self.win.max_attempts_spin.setValue(1)  # 与真实使用一致：上限 1 次，交卷后次数已用完
+        cdp_port = self._launch_edge()
+        self._run_node_script(
+            "browser_last_score_e2e.js",
+            [str(cdp_port), self.html_path.as_uri(), "张三", "5", urls["start"], urls["stop"]],
+            events,
+            {"start": lambda: self.win.btn_exam.click(), "stop": lambda: self.win.btn_exam.click()},
+        )
+        # 服务端按 IP 记录了最近一次已完成测试的得分
+        self.assertEqual(self.win.service.ip_last_scores.get("127.0.0.1"), EXPECTED_SCORE)
+        self.assertFalse(self.win.service.state.running)
+
     def test_real_browser_timeout_then_retest(self):
         """超时自动结算后仍可重新测试（服务端不能把超时会话判定为无法重测）。"""
         events, urls = self._run_callback_server({"/start": "start", "/shorten": "shorten"})

@@ -278,6 +278,113 @@ class ServerHashVerificationTests(unittest.TestCase):
         self.assertEqual(out[0][1], {"type": "error", "message": CLIENT_TAMPERED, "code": "client_tampered"})
         self.assertTrue(self.svc.sessions["c1"].tampered)
 
+    # ---------- 回归：被拒的篡改客户端不能消耗/转嫁测试次数 ----------
+
+    def _limit_one_service(self) -> tuple[ExamService, str, str]:
+        ip = "10.0.0.5"
+        svc = ExamService(expected_client_hash=self.expected)
+        svc.set_limits(max_attempts_per_ip=1)
+        svc.start_exam([{"id": 1, "question": "q", "options": ["a", "b"], "answer": "a", "explanation": ""}], 5)
+        return svc, ip, self.expected
+
+    def test_tampered_client_first_does_not_consume_the_only_attempt(self):
+        svc, ip, good = self._limit_one_service()
+        svc.client_connected("bad", ip)
+        out = svc.handle("bad", ip, {"type": "hello", "client_hash": "0" * 64})
+        self.assertEqual(out[0][1]["code"], "client_tampered")
+        bad = svc.sessions["bad"]
+        self.assertTrue(bad.tampered)
+        self.assertFalse(bad.attempt_counted)
+        self.assertIsNone(bad.started_at)
+        self.assertEqual(svc.ip_attempts, {})
+        self.assertEqual(svc.remaining_attempts(ip), 1)
+        svc.client_disconnected("bad")
+
+        svc.client_connected("good", ip)
+        hs = svc.handle("good", ip, {"type": "hello", "client_hash": good})[0][1]
+        self.assertEqual(hs["type"], "handshake")
+        self.assertEqual((hs["used_attempts"], hs["remaining_attempts"]), (0, 1))
+        ack = svc.handle("good", ip, {"type": "set_name", "name": "张三", "new_attempt": True})[0][1]
+        self.assertEqual(ack["type"], "name_ack")
+        self.assertEqual((ack["used_attempts"], ack["remaining_attempts"]), (1, 0))
+        self.assertEqual(svc.ip_attempts, {ip: 1})
+        self.assertTrue(svc.sessions["good"].attempt_counted)
+
+    def test_tampered_session_does_not_keep_or_pass_on_inherited_attempt_state(self):
+        svc, ip, good = self._limit_one_service()
+        # 1) 原版客户端已开始答题，用掉唯一一次（max_attempts_per_ip = 1）
+        svc.client_connected("legit", ip)
+        self.assertEqual(svc.handle("legit", ip, {"type": "hello", "client_hash": good})[0][1]["type"], "handshake")
+        self.assertEqual(svc.handle("legit", ip, {"type": "set_name", "name": "张三", "new_attempt": True})[0][1]["type"], "name_ack")
+        self.assertEqual(svc.handle("legit", ip, {"type": "get_question", "index": 1})[0][1]["type"], "question")
+        legit = svc.sessions["legit"]
+        self.assertTrue(legit.attempt_counted)
+        self.assertIsNotNone(legit.started_at)
+
+        # 2) 原版客户端断开（关闭页面）后，篡改客户端从同一 IP 连入：
+        #    连接层会把未交卷会话的进度继承给新会话（含 attempt_counted / started_at）
+        svc.client_disconnected("legit")
+        svc.client_connected("evil", ip)
+        evil = svc.sessions["evil"]
+        self.assertTrue(evil.attempt_counted)   # 继承自 legit
+        self.assertIsNotNone(evil.started_at)
+        self.assertEqual(evil.current_index, 1)
+
+        # 3) 哈希不对被拒：继承来的计次/进度必须全部清掉，且不影响合法会话与全局次数
+        out = svc.handle("evil", ip, {"type": "hello", "client_hash": "bad"})[0][1]
+        self.assertEqual(out["code"], "client_tampered")
+        self.assertTrue(evil.tampered)
+        self.assertFalse(evil.verified)
+        self.assertFalse(evil.attempt_counted)
+        self.assertIsNone(evil.started_at)
+        self.assertFalse(evil.finished)
+        self.assertEqual((evil.current_index, evil.score, evil.answered), (0, 0, 0))
+        self.assertEqual((evil.order, evil.answers), ([], {}))
+        self.assertEqual(svc.ip_attempts, {ip: 1})   # 仍只是合法会话用掉的那一次
+        self.assertTrue(legit.attempt_counted)
+        self.assertEqual(legit.current_index, 1)
+        svc.client_disconnected("evil")
+
+        # 4) 原版客户端重新连接（等同于重新打开客户端）。为单独检验“篡改会话是否转嫁计次”，
+        #    先让原本那场已用掉次数的合法测试结束（例如超时），这样重连时唯一可能继承的旧会话就是被拒的篡改会话。
+        legit.finished = True
+        legit.timed_out = True
+        svc.client_connected("retry", ip)
+        retry = svc.sessions["retry"]
+        self.assertFalse(retry.tampered)
+        self.assertFalse(retry.attempt_counted)
+        self.assertIsNone(retry.started_at)
+        self.assertEqual((retry.current_index, retry.score), (0, 0))
+        hs = svc.handle("retry", ip, {"type": "hello", "client_hash": good})[0][1]
+        self.assertEqual(hs["type"], "handshake")
+        self.assertEqual((hs["used_attempts"], hs["remaining_attempts"]), (1, 0))
+        # 次数确实已被合法会话用完：必须正常返回重试上限错误，而不是因继承 attempt_counted=True 被当成“已计次”放行
+        err = svc.handle("retry", ip, {"type": "set_name", "name": "张三", "new_attempt": True})[0][1]
+        self.assertEqual(err["type"], "error")
+        self.assertEqual(err["code"], "retest_limit")
+        self.assertFalse(retry.attempt_counted)
+        self.assertEqual(svc.ip_attempts, {ip: 1})   # 没有任何路径额外增加次数
+
+    def test_tampered_session_inheriting_finished_state_is_cleaned_too(self):
+        svc, ip, good = self._limit_one_service()
+        svc.client_connected("old", ip)
+        svc.handle("old", ip, {"type": "hello", "client_hash": good})
+        svc.handle("old", ip, {"type": "set_name", "name": "张三", "new_attempt": True})
+        svc.client_disconnected("old")   # 未交卷断开，新连接会继承进度
+        svc.client_connected("evil", ip)
+        evil = svc.sessions["evil"]
+        self.assertTrue(evil.attempt_counted)
+        svc.handle("evil", ip, {"type": "hello", "client_hash": "x" * 64})
+        self.assertTrue(evil.tampered)
+        self.assertFalse(evil.attempt_counted)
+        self.assertIsNone(evil.started_at)
+        self.assertFalse(evil.finished)
+        # 被拒后继续发业务请求：一律拒绝，且不会计次
+        for msg in ({"type": "get_count"}, {"type": "set_name", "name": "李四", "new_attempt": True}, {"type": "retest"}):
+            res = svc.handle("evil", ip, msg)[0][1]
+            self.assertEqual(res.get("code"), "client_tampered")
+        self.assertEqual(svc.ip_attempts, {ip: 1})
+
     def test_expected_hash_none_disables_check_for_plain_unit_tests(self):
         svc = ExamService()
         svc.client_connected("c1", "1.1.1.1")
@@ -412,6 +519,60 @@ class RealWebSocketIntegrityTests(unittest.TestCase):
                 assert json.loads(ws.recv(timeout=5))["type"] == "result"
         self._run_worker(client)
         self.assertFalse(any(s.tampered for s in self.win.service.sessions.values()))
+
+    def test_tampered_client_first_does_not_use_the_only_attempt_of_ip(self):
+        """回归：先把 同一 IP 最多测试次数 设为 1，篡改客户端连接被拒后，原版客户端仍可握手并开始测试。"""
+        self.win.max_attempts_spin.setValue(1)   # 立即保存并同步到服务；setUp 中已点击开始考试
+        self.assertEqual(self.win.service.state.max_attempts_per_ip, 1)
+
+        def client():
+            with connect(f"ws://127.0.0.1:{self.port}", open_timeout=5) as bad:
+                bad.send(json.dumps({"type": "hello", "client_hash": "f" * 64}))
+                self._assert_rejected(bad)
+            with connect(f"ws://127.0.0.1:{self.port}", open_timeout=5) as good:
+                good.send(json.dumps(hello_payload()))
+                hs = json.loads(good.recv(timeout=5))
+                assert hs["type"] == "handshake", hs
+                assert (hs["used_attempts"], hs["remaining_attempts"]) == (0, 1), hs
+                good.send(json.dumps({"type": "set_name", "name": "张三", "new_attempt": True}))
+                ack = json.loads(good.recv(timeout=5))
+                assert ack["type"] == "name_ack", ack
+                assert (ack["used_attempts"], ack["remaining_attempts"]) == (1, 0), ack
+
+        self._run_worker(client)
+        self.assertEqual(self.win.service.ip_attempts, {"127.0.0.1": 1})
+        # 唯一一行有效记录属于原版客户端；被拒的篡改会话没有占用次数
+        self.assertIn("张三", [self.win.table.item(r, 0).text() for r in range(self.win.table.rowCount())])
+
+    def test_tampered_client_during_answering_does_not_break_or_take_over_attempt(self):
+        """回归：原版客户端答题中，篡改客户端从同 IP 连入被拒后，原版连接仍保持已认证/已计次状态。"""
+        self.win.max_attempts_spin.setValue(1)
+
+        def client():
+            with connect(f"ws://127.0.0.1:{self.port}", open_timeout=5) as good:
+                good.send(json.dumps(hello_payload()))
+                assert json.loads(good.recv(timeout=5))["type"] == "handshake"
+                good.send(json.dumps({"type": "set_name", "name": "张三", "new_attempt": True}))
+                ack = json.loads(good.recv(timeout=5))
+                assert ack["type"] == "name_ack" and ack["remaining_attempts"] == 0, ack
+                with connect(f"ws://127.0.0.1:{self.port}", open_timeout=5) as bad:
+                    bad.send(json.dumps({"type": "hello", "client_hash": "bad"}))
+                    self._assert_rejected(bad)
+                # 原版连接不受影响
+                good.send(json.dumps({"type": "get_question", "index": 1}))
+                q = json.loads(good.recv(timeout=5))
+                assert q["type"] == "question", q
+
+        self._run_worker(client)
+        sessions = self.win.service.sessions
+        self.assertEqual(self.win.service.ip_attempts, {"127.0.0.1": 1})
+        evil = [s for s in sessions.values() if s.tampered]
+        self.assertEqual(len(evil), 1)
+        self.assertFalse(evil[0].attempt_counted)   # 没有继承/保留计次
+        good = [s for s in sessions.values() if s.verified and not s.tampered]
+        self.assertEqual(len(good), 1)
+        self.assertTrue(good[0].attempt_counted)
+        self.assertIsNotNone(good[0].started_at)
 
     def test_rejected_connection_does_not_block_other_clients(self):
         def client():

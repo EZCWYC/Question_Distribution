@@ -93,36 +93,42 @@ class GradesXlsxTests(unittest.TestCase):
             ws = wb["成绩表"]
             headers = [c.value for c in ws[3]]
             self.assertEqual(headers, [name for _, name, _ in COLUMNS])
+            # 需求：导出的成绩表不显示“状态”“测试进度”（也不应再有已交卷/已结束之类的状态统计）
+            self.assertNotIn("状态", headers)
+            self.assertNotIn("测试进度", headers)
+            self.assertNotIn("进度", headers)
+            self.assertEqual(len(headers), 11)
+            self.assertEqual(headers, ["序号", "姓名", "客户端 IP", "分数", "答对题数", "总题数", "每题分数", "开始时间", "提交/结束时间", "用时", "客户端会话 ID"])
             self.assertEqual(ws["A1"].value, "信息技术基础(样例题目) · 考试成绩表")
             self.assertIn("2026-12-28 20:50:00", ws["A2"].value)
             self.assertIn("考生人数：4", ws["A2"].value)
-            self.assertIn("已交卷/已结束：2 人", ws["A2"].value)
+            self.assertNotIn("已交卷", ws["A2"].value)
+            self.assertNotIn("已结束", ws["A2"].value)
             self.assertEqual(ws.freeze_panes, "A4")
-            self.assertEqual(ws.auto_filter.ref, "A3:M7")
+            self.assertEqual(ws.auto_filter.ref, "A3:K7")
             self.assertEqual(ws.max_row, 7)
-            self.assertEqual(ws.max_column, 13)
+            self.assertEqual(ws.max_column, 11)
             rows = read_back_rows(out)
             self.assertEqual(len(rows), 4)
+            self.assertTrue(all(len(r) == 11 for r in rows))
             first = dict(zip(headers, rows[0]))
             self.assertEqual(first["序号"], 1)
             self.assertEqual(first["姓名"], "张三")
             self.assertEqual(first["客户端 IP"], "10.0.0.5")
-            self.assertEqual(first["状态"], "已结束")
             self.assertEqual(first["分数"], 15)
             self.assertEqual(first["答对题数"], 3)
             self.assertEqual(first["总题数"], 5)
             self.assertEqual(first["每题分数"], 5)
-            self.assertEqual(first["测试进度"], "5/5")
             self.assertEqual(first["用时"], "01:05")
             self.assertEqual(first["客户端会话 ID"], "c1")
             self.assertEqual(first["开始时间"], datetime.fromtimestamp(1766925600.0))
             self.assertEqual(first["提交/结束时间"], datetime.fromtimestamp(1766925665.0))
-            # 分数列是数值而不是文本，便于 Excel 求和/排序
+            # 分数/答对题数列是数值而不是文本，便于 Excel 求和/排序（移除状态/进度列后：分数在 D、答对在 E）
+            self.assertEqual(ws["D4"].data_type, "n")
             self.assertEqual(ws["E4"].data_type, "n")
-            self.assertEqual(ws["F4"].data_type, "n")
-            # 超时：状态已超时、0 分、用时 02:00
+            # 超时：0 分、用时 02:00；表格里不出现“已超时”等状态文字
             second = dict(zip(headers, rows[1]))
-            self.assertEqual((second["姓名"], second["状态"], second["分数"], second["用时"]), ("李四", "已超时", 0, "02:00"))
+            self.assertEqual((second["姓名"], second["分数"], second["用时"]), ("李四", 0, "02:00"))
             # 未交卷/被拒绝：没有分数、没有结束时间，用 — 占位
             for idx in (2, 3):
                 row = dict(zip(headers, rows[idx]))
@@ -130,8 +136,10 @@ class GradesXlsxTests(unittest.TestCase):
                 self.assertEqual(row["答对题数"], "—")
                 self.assertIsNone(row["提交/结束时间"])
                 self.assertEqual(row["用时"], "—")
-            self.assertEqual(dict(zip(headers, rows[2]))["测试进度"], "2/5")
-            self.assertEqual(dict(zip(headers, rows[3]))["状态"], "次数已用完")
+            # 整个工作簿任何单元格都不应包含状态/进度文本
+            all_text = "\n".join(str(v) for r in ws.iter_rows(values_only=True) for v in r if v is not None)
+            for forbidden in ("已结束", "已超时", "答题中", "次数已用完", "已断开", "测试进度", "状态"):
+                self.assertNotIn(forbidden, all_text, forbidden)
             # 表头样式：深蓝底、白色粗体
             self.assertTrue(ws["A3"].font.bold)
             self.assertEqual(ws["A3"].fill.fgColor.rgb[-6:], "1E40AF")
@@ -313,10 +321,10 @@ class GradeExportUiTests(_QtCase):
             self.assertEqual([r["姓名"] for r in rows], ["张三", "李四", "王五"])
             self.assertEqual([r["分数"] for r in rows], [15, 25, "—"])
             self.assertEqual([r["答对题数"] for r in rows], [3, 5, "—"])
-            self.assertEqual([r["状态"] for r in rows], ["已结束", "已结束", "答题中"])
+            self.assertNotIn("状态", headers)
+            self.assertNotIn("测试进度", headers)
             self.assertEqual([r["总题数"] for r in rows], [5, 5, 5])
             self.assertEqual([r["每题分数"] for r in rows], [5, 5, 5])
-            self.assertEqual([r["测试进度"] for r in rows], ["5/5", "5/5", "2/5"])
             self.assertEqual(rows[0]["用时"], "01:05")
             self.assertEqual(rows[2]["用时"], "—")
             self.assertIn("考试成绩表", ws["A1"].value)
@@ -356,8 +364,9 @@ class GradeExportUiTests(_QtCase):
              mock.patch.object(QMessageBox, "exec", lambda box: 0):
             self.win.btn_export.click()
         rows = [dict(zip([n for _, n, _ in COLUMNS], r)) for r in read_back_rows(out)]
-        self.assertEqual([(r["姓名"], r["状态"], r["分数"]) for r in rows],
-                         [("张三", "答题中", "—"), ("赵六", "已断开", "—")])
+        # 导出的表格里不包含状态/进度列；未交卷者没有分数（内部记录仍保留状态/进度用于界面与排序）
+        self.assertEqual([(r["姓名"], r["分数"]) for r in rows], [("张三", "—"), ("赵六", "—")])
+        self.assertEqual(set(rows[0]), {"序号", "姓名", "客户端 IP", "分数", "答对题数", "总题数", "每题分数", "开始时间", "提交/结束时间", "用时", "客户端会话 ID"})
 
     def test_export_failure_shows_warning_not_crash(self):
         self._submit(self.win.service, "c1", "10.0.0.5", "张三", 3)

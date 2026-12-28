@@ -741,6 +741,10 @@
     if (typeof msg.explanation_available === "boolean") {
       state.explanationAvailable = msg.explanation_available;
     }
+    // 上一轮得分以服务端记录为准：刷新或重新打开客户端后，握手/限制载荷会带回该 IP 最近一次完成测试的得分
+    if (Object.prototype.hasOwnProperty.call(msg, "last_score")) {
+      state.lastScore = (typeof msg.last_score === "number" && isFinite(msg.last_score)) ? msg.last_score : null;
+    }
     if (msg.remaining_seconds === null) {
       state.deadlineAt = null;
     } else if (typeof msg.remaining_seconds === "number") {

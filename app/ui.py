@@ -192,7 +192,12 @@ class MainWindow(QMainWindow):
         self._config_path = config_path or (data_dir() / "config.json")
         self.cfg: dict[str, Any] = load_config(self._config_path)
         # 客户端完整性校验：期望哈希由内置模板（去掉服务器地址字段后）计算，客户端 hello 上报的哈希必须一致
-        self.service = ExamService(on_sessions_changed=self.refresh_table, expected_client_hash=client_expected_hash())
+        self.service = ExamService(
+            on_sessions_changed=self.refresh_table,
+            expected_client_hash=client_expected_hash(),
+            # 上一轮得分持久化在配置目录旁的 last_scores.json：服务端结束/重启后客户端重连仍能回显
+            scores_path=self._config_path.with_name("last_scores.json"),
+        )
         self.bridge = WebSocketBridge(self)
         self.bridge.clientConnected.connect(self._on_client_connected)
         self.bridge.clientDisconnected.connect(self._on_client_disconnected)
@@ -1084,11 +1089,36 @@ class MainWindow(QMainWindow):
         self.refresh_table()
 
     # ------------------------------------------------------------------ 表格刷新
+    @staticmethod
+    def _session_has_attempt_progress(s: Any) -> bool:
+        """该会话是否已经真正开始/完成过一次作答（用于区分“刚连上的空会话”）。"""
+        return bool(
+            s.finished
+            or s.attempt_counted
+            or s.started_at is not None
+            or s.current_index > 0
+            or s.answered > 0
+        )
+
     def _visible_sessions(self) -> list[Any]:
-        """客户端列表实际显示的行：同一 IP 只保留最后一次会话。"""
+        """客户端列表实际显示的行：同一 IP 只占一行。
+
+        一般取该 IP 最后一次会话的状态；但若该 IP 最近一次已完成测试（交卷/超时，已有成绩），
+        之后只是重新打开客户端/刷新连接（新会话尚未真正开始新的作答），仍保留显示那条已完成成绩，
+        避免客户端重连后列表里的上一轮得分/状态消失。只有新会话真的开始/完成了新一轮作答才替换。
+        """
         merged: dict[str, Any] = {}
         for s in list(self.service.sessions.values()):
-            merged[s.ip] = s  # 后出现的覆盖先出现的，即保留最后一次
+            prev = merged.get(s.ip)
+            if (
+                prev is not None
+                and getattr(prev, "finished", False)
+                and not getattr(prev, "tampered", False)
+                and not self._session_has_attempt_progress(s)
+            ):
+                # 新的空会话（刚连上/被拒绝/被篡改断开/尚未开始）不覆盖已完成的成绩行
+                continue
+            merged[s.ip] = s
         return list(merged.values())
 
     def _session_view(self, s: Any) -> dict[str, Any]:
@@ -1142,7 +1172,11 @@ class MainWindow(QMainWindow):
             self.dash_title.setText(f"当前测试人：{cur.name or '未填写姓名'}")
         else:
             self.dash_title.setText("当前测试人：—")
-        online = sum(1 for s in rows if s.connected)
+        # 在线人数按原始会话统计：同一 IP 有多个连接只算 1 人（即使列表行保留的是该 IP 上一轮已完成成绩）
+        online = len({
+            s.ip for s in self.service.sessions.values()
+            if s.connected and not getattr(s, "tampered", False)
+        })
         submitted = sum(1 for s in rows if s.finished)
         self.dash_sub.setText(f"在线客户端 {online} 人 · 已提交 {submitted} 人")
 

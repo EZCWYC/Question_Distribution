@@ -59,7 +59,8 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:  # noqa: BLE001 - 自检失败只返回非零退出码
             print(f"smoke export failed: {exc}", file=sys.stderr)
             return 1
-        ok = len(rows) == 1 and rows[0][1] == "自检" and rows[0][4] == 10
+        # 列顺序：序号、姓名、客户端 IP、分数、…（成绩表不再导出状态/进度列，分数在第 4 列）
+        ok = len(rows) == 1 and rows[0][1] == "自检" and rows[0][3] == 10
         print(str(target) if ok else "smoke export verification failed")
         return 0 if ok else 1
 

@@ -7,9 +7,11 @@ Qt 层调用 handle()/client_connected()/client_disconnected()/check_timeouts()�
 from __future__ import annotations
 
 import hmac
+import json
 import time
 import random
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 from .questions import explanation_question, public_question
@@ -102,6 +104,7 @@ class ExamService:
         points_per_question: int = 1,
         on_sessions_changed: Callable[[], None] | None = None,
         expected_client_hash: str | None = None,
+        scores_path: str | Path | None = None,
     ) -> None:
         self.state = ExamState(
             questions=list(questions or []),
@@ -116,6 +119,45 @@ class ExamService:
         self.ip_attempts: dict[str, int] = {}
         # 本轮考试各 IP 最后一次填写的姓名：同一场考试不再重复输入姓名
         self.ip_names: dict[str, str] = {}
+        # 本轮考试各 IP 最近一次已完成的测试得分（交卷或超时结算时记录，重开客户端后回显“上一轮得分”）
+        # 传入 scores_path 时持久化到磁盘：服务端结束/重启后客户端重新连接仍能回显上一轮成绩；
+        # 老师开始新一轮（start_exam）时清空并删除该文件。
+        self._scores_path: Path | None = Path(scores_path) if scores_path is not None else None
+        self.ip_last_scores: dict[str, int] = self._load_last_scores()
+
+    # ---------- 上一轮得分的持久化 ----------
+
+    def _load_last_scores(self) -> dict[str, int]:
+        path = self._scores_path
+        if path is None or not path.is_file():
+            return {}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        scores: dict[str, int] = {}
+        for ip, score in raw.items():
+            if isinstance(ip, str) and ip and isinstance(score, int) and not isinstance(score, bool) and score >= 0:
+                scores[ip] = score
+        return scores
+
+    def _save_last_scores(self) -> None:
+        path = self._scores_path
+        if path is None:
+            return
+        try:
+            if not self.ip_last_scores:
+                path.unlink(missing_ok=True)
+                return
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps(self.ip_last_scores, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(path)
+        except OSError:
+            # 持久化只是增强（跨重启回显）：磁盘满/无权限等不能影响正常考试流程
+            pass
 
     # ---------- 状态变更（UI 调用） ----------
 
@@ -159,6 +201,8 @@ class ExamService:
         self.state.started_at = time.time()
         self.ip_attempts.clear()
         self.ip_names.clear()
+        self.ip_last_scores.clear()
+        self._save_last_scores()
         for s in self.sessions.values():
             s.name = ""
             s.finished = False
@@ -217,6 +261,8 @@ class ExamService:
                 and other.client_id != client_id
                 and not other.connected
                 and not other.finished
+                and not other.tampered      # 被拒的篡改会话不继承任何状态，也不把计次传给重连的客户端
+                and not other.rejected      # 次数用完被拒的会话同样不继承
             ):
                 prev = other
         if prev is not None and self.state.running:
@@ -259,6 +305,9 @@ class ExamService:
         s.current_index = self.state.total
         s.submitted_at = now
         s.elapsed_ms = max(0, int((now - s.started_at) * 1000))
+        # 超时自动结算为 0 分：同样记为最近一次完成测试的得分，重开客户端可回显
+        self.ip_last_scores[s.ip] = 0
+        self._save_last_scores()
         payload: dict[str, Any] = {"type": "exam_timeout", "message": TIME_UP, "elapsed_ms": s.elapsed_ms}
         # 带上剩余次数等状态：客户端据此提示还能不能重测
         payload.update(self._limits_payload(s, now))
@@ -279,8 +328,35 @@ class ExamService:
             self._changed()
         return out
 
+    @staticmethod
+    def _mark_tampered(s: ClientSession) -> None:
+        """把会话标记为“篡改被拒”，并清空一切作答/计次状态。
+
+        被拒的连接可能继承了同一 IP 上一个正在答题会话的进度（attempt_counted / started_at 等），
+        必须全部清掉：被拒会话绝不算一次测试，也不能把继承来的计次状态再传给之后重连的原版客户端。
+        """
+        s.tampered = True
+        s.verified = False
+        s.attempt_counted = False
+        s.started_at = None
+        s.finished = False
+        s.timed_out = False
+        s.rejected = False
+        s.current_index = 0
+        s.correct = 0
+        s.score = 0
+        s.answered = 0
+        s.submitted_at = None
+        s.elapsed_ms = 0
+        s.order = []
+        s.answers = {}
+
     def _count_attempt(self, s: ClientSession, now: float) -> dict[str, Any] | None:
         """客户端开始考试：检查 IP 重测次数并记录开始时刻。返回错误载荷或 None。"""
+        # 防御：启用校验时，未通过 hello 哈希校验（或已被判篡改）的会话绝不能计次/开始计时
+        if self.expected_client_hash is not None and (s.tampered or not s.verified):
+            self._mark_tampered(s)
+            return self._tampered_error()
         if s.attempt_counted:
             return None
         limit = self.state.max_attempts_per_ip
@@ -354,6 +430,9 @@ class ExamService:
             "show_explanation": self.state.show_explanation,
             "show_explanation_when_attempts_exhausted": self.state.show_explanation_when_attempts_exhausted,
             "explanation_available": self._explanation_allowed(s),
+            # 该 IP 本轮最近一次已完成测试（交卷/超时）的得分；尚未完成过任何测试时为 null。
+            # 随握手及各限制载荷下发，客户端刷新/重新打开后仍能显示“上一轮得分”。
+            "last_score": self.ip_last_scores.get(s.ip),
         }
 
     def _is_answering(self, s: ClientSession) -> bool:
@@ -413,7 +492,7 @@ class ExamService:
             if s.tampered:
                 return [(client_id, self._tampered_error())]
             if not s.verified:
-                s.tampered = True
+                self._mark_tampered(s)
                 self._changed()
                 return [(client_id, self._tampered_error())]
 
@@ -427,10 +506,7 @@ class ExamService:
                 # hmac.compare_digest：常量时间比较，避免计时侧信道
                 if not supplied or not hmac.compare_digest(supplied, self.expected_client_hash):
                     # 哈希不对：标记为篡改并拒绝；调用方（MainWindow）收到 code=client_tampered 后断开连接
-                    s.tampered = True
-                    s.verified = False
-                    s.started_at = None
-                    s.finished = False
+                    self._mark_tampered(s)
                     self._changed()
                     return [(client_id, self._tampered_error())]
                 s.verified = True
@@ -666,6 +742,9 @@ class ExamService:
         s.current_index = total
         s.submitted_at = now
         s.elapsed_ms = self._elapsed_ms(message, s, now)
+        # 记录该 IP 本轮最近一次完成测试的得分：之后刷新或重新打开客户端，握手即可回显“上一轮得分”
+        self.ip_last_scores[s.ip] = s.score
+        self._save_last_scores()
         self._changed()
 
         payload: dict[str, Any] = {

@@ -29,16 +29,16 @@ FILE_PREFIX = "成绩表_"
 FILE_SUFFIX = ".xlsx"
 
 # 表头（顺序即列顺序）：(字段键, 显示名, 列宽)
+# 导出的成绩表只包含成绩相关列：不导出“状态”“测试进度”等作答过程信息。
+# （GradeRecord 仍保留 status/progress 供界面排序与判断是否已完成，仅不写入表格。）
 COLUMNS: list[tuple[str, str, int]] = [
     ("seq", "序号", 6),
     ("name", "姓名", 16),
     ("ip", "客户端 IP", 16),
-    ("status", "状态", 12),
     ("score", "分数", 9),
     ("correct", "答对题数", 11),
     ("total", "总题数", 9),
     ("points_per_question", "每题分数", 11),
-    ("progress", "测试进度", 11),
     ("started_at", "开始时间", 21),
     ("submitted_at", "提交/结束时间", 21),
     ("elapsed", "用时", 12),
@@ -168,8 +168,7 @@ def write_grades_xlsx(
     ws["A1"].alignment = Alignment(horizontal="left", vertical="center")
     ws.row_dimensions[1].height = 30
 
-    finished = sum(1 for r in records if r.status in (STATUS_FINISHED, STATUS_TIMEOUT))
-    summary = f"导出时间：{when.strftime('%Y-%m-%d %H:%M:%S')}    考生人数：{len(records)}    已交卷/已结束：{finished} 人"
+    summary = f"导出时间：{when.strftime('%Y-%m-%d %H:%M:%S')}    考生人数：{len(records)}"
     ws.merge_cells(f"A2:{last_col}2")
     _put_text(ws["A2"], summary)
     ws["A2"].font = _SUB_FONT
