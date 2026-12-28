@@ -24,9 +24,10 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QStackedWidget, QSpinBox
 from websockets.sync.client import connect
 
+from app.client_builder import client_expected_hash
 from app.config import load_config
 from app.ui import MainWindow
-from tests.test_qt_e2e import QUESTION_FILE, free_port
+from tests.test_qt_e2e import QUESTION_FILE, free_port, hello_payload
 
 
 class UiFeatureTests(unittest.TestCase):
@@ -259,11 +260,14 @@ class UiFeatureTests(unittest.TestCase):
         svc = win.service
         svc.start_exam(win._questions, 5)
         svc.client_connected("c1", "10.0.0.5")
+        svc.handle("c1", "10.0.0.5", hello_payload())  # 先通过客户端哈希校验（真实连接由客户端自动上报）
         svc.handle("c1", "10.0.0.5", {"type": "set_name", "name": "张三"})
         svc.handle("c1", "10.0.0.5", {"type": "get_question", "index": 2})
         svc.client_disconnected("c1")
         svc.client_connected("c2", "10.0.0.5")
+        svc.handle("c2", "10.0.0.5", hello_payload())
         svc.client_connected("c3", "10.0.0.6")
+        svc.handle("c3", "10.0.0.6", hello_payload())
         win.refresh_table()
         # 同一 IP 只保留一行，且显示最后一次（新连接）的状态
         self.assertEqual(win.table.rowCount(), 2)
@@ -282,8 +286,10 @@ class UiFeatureTests(unittest.TestCase):
         svc.set_limits(max_attempts_per_ip=1)
         svc.start_exam(win._questions, 5)
         svc.client_connected("c1", "10.0.0.7")
+        svc.handle("c1", "10.0.0.7", hello_payload())
         svc.handle("c1", "10.0.0.7", {"type": "set_name", "name": "张三"})
         svc.client_connected("c2", "10.0.0.7")
+        svc.handle("c2", "10.0.0.7", hello_payload())
         res = svc.handle("c2", "10.0.0.7", {"type": "set_name", "name": "李四"})[0][1]
         self.assertEqual(res.get("code"), "retest_limit")
         win.refresh_table()
@@ -300,7 +306,7 @@ class UiFeatureTests(unittest.TestCase):
         self.assertTrue(win.service.state.show_explanation)
         self.assertTrue(load_config(self.cfg_path)["show_explanation_after_exam"])
         win.service.client_connected("x", "1.1.1.1")
-        msg = win.service.handle("x", "1.1.1.1", {"type": "hello"})[0][1]
+        msg = win.service.handle("x", "1.1.1.1", {"type": "hello", "client_hash": client_expected_hash()})[0][1]
         self.assertTrue(msg["show_explanation"])
         win.explain_check.setChecked(False)
         self.assertFalse(win.service.state.show_explanation)
@@ -317,7 +323,7 @@ class UiFeatureTests(unittest.TestCase):
         # 旧开关保持关闭
         self.assertFalse(win.service.state.show_explanation)
         win.service.client_connected("x", "1.1.1.1")
-        msg = win.service.handle("x", "1.1.1.1", {"type": "hello"})[0][1]
+        msg = win.service.handle("x", "1.1.1.1", {"type": "hello", "client_hash": client_expected_hash()})[0][1]
         self.assertTrue(msg["show_explanation_when_attempts_exhausted"])
         self.assertIn("explanation_available", msg)
         win.explain_exhausted_check.setChecked(False)
@@ -347,7 +353,7 @@ class UiFeatureTests(unittest.TestCase):
         def worker():
             try:
                 with connect(f"ws://127.0.0.1:{self.port}", open_timeout=5) as ws:
-                    ws.send(json.dumps({"type": "hello"}))
+                    ws.send(json.dumps({"type": "hello", "client_hash": client_expected_hash()}))
                     assert self._recv_type(ws, "handshake")["type"] == "handshake"
                     self._run_in_main(lambda: self.win.btn_exam.click())
                     ws.send(json.dumps({"type": "set_name", "name": "张三"}))
@@ -394,7 +400,7 @@ class UiFeatureTests(unittest.TestCase):
         def worker():
             try:
                 with connect(f"ws://127.0.0.1:{self.port}", open_timeout=5) as ws:
-                    ws.send(json.dumps({"type": "hello"}))
+                    ws.send(json.dumps({"type": "hello", "client_hash": client_expected_hash()}))
                     assert self._recv_type(ws, "handshake")["type"] == "handshake"
                     # 通过设置页把单次最长测试时间设为 1 分钟（会保存到配置并同步到服务）
                     self._run_in_main(lambda: self.win.max_minutes_spin.setValue(1))
@@ -448,14 +454,14 @@ class UiFeatureTests(unittest.TestCase):
                 self._run_in_main(lambda: self.win.max_attempts_spin.setValue(1))
                 self._run_in_main(lambda: self.win.btn_exam.click())
                 with connect(f"ws://127.0.0.1:{self.port}", open_timeout=5) as ws1:
-                    ws1.send(json.dumps({"type": "hello"}))
+                    ws1.send(json.dumps({"type": "hello", "client_hash": client_expected_hash()}))
                     assert self._recv_type(ws1, "handshake")["type"] == "handshake"
                     ws1.send(json.dumps({"type": "set_name", "name": "张三"}))
                     ack = self._recv_type(ws1, "name_ack")
                     assert ack["name"] == "张三", ack
                     log.append("first attempt allowed")
                     with connect(f"ws://127.0.0.1:{self.port}", open_timeout=5) as ws2:
-                        ws2.send(json.dumps({"type": "hello"}))
+                        ws2.send(json.dumps({"type": "hello", "client_hash": client_expected_hash()}))
                         assert self._recv_type(ws2, "handshake")["type"] == "handshake"
                         ws2.send(json.dumps({"type": "set_name", "name": "李四"}))
                         err = self._recv_type(ws2, "error")

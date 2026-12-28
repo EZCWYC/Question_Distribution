@@ -25,11 +25,17 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 from websockets.sync.client import connect
 
+from app.client_builder import client_expected_hash
 from app.config import load_config
 from app.questions import load_questions
 from app.ui import MainWindow
 
 QUESTION_FILE = ROOT / "questions" / "信息技术基础(样例题目).json"
+
+
+def hello_payload() -> dict:
+    """带客户端自身哈希的 hello（真实客户端会先对自身 HTML 求哈希再上报）。"""
+    return {"type": "hello", "client_hash": client_expected_hash()}
 
 
 def free_port() -> int:
@@ -115,7 +121,7 @@ class QtE2ETests(unittest.TestCase):
         def worker():
             try:
                 with connect(f"ws://127.0.0.1:{self.port}", open_timeout=5) as ws:
-                    ws.send(json.dumps({"type": "hello"}))
+                    ws.send(json.dumps(hello_payload()))
                     hs = json.loads(ws.recv(timeout=5))
                     assert hs["type"] == "handshake" and hs["client_ip"] == "127.0.0.1", hs
                     log.append("handshake ok")
@@ -196,7 +202,7 @@ class QtE2ETests(unittest.TestCase):
                 log.append(f"port switch reset/disconnect reflected: {row}")
 
                 with connect(f"ws://127.0.0.1:{new_port}", open_timeout=5) as ws2:
-                    ws2.send(json.dumps({"type": "hello"}))
+                    ws2.send(json.dumps(hello_payload()))
                     hs2 = self._recv_type(ws2, "handshake")
                     assert hs2["type"] == "handshake", hs2
                     ws2.send(json.dumps({"type": "get_question", "index": 1}))

@@ -1,6 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
-<head>
+<html lang="zh-CN"><head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>信息技术测试 · 答题客户端</title>
@@ -321,7 +320,7 @@
       </div>
       <div>
         <span class="timer" id="timerText" aria-label="用时">00:00</span>
-        <span class="left-time" id="leftText" aria-label="剩余时间" hidden>剩余 00:00</span>
+        <span class="left-time" id="leftText" aria-label="剩余时间" hidden="">剩余 00:00</span>
       </div>
     </div>
     <div class="progress"><i id="progressBar"></i></div>
@@ -341,7 +340,7 @@
           <div class="rule"><b>逐题作答</b>点击“下一题”后才会获取下一道题。</div>
           <div class="rule"><b>一次提交</b>最后一题按钮变为“提交答案”，答案将一次性提交。</div>
         </div>
-        <button class="btn-primary" id="startBtn" type="button" disabled>开始答题</button>
+        <button class="btn-primary" id="startBtn" type="button" disabled="">开始答题</button>
         <div class="notice hide" id="welcomeNotice"></div>
       </section>
 
@@ -352,7 +351,7 @@
         <div class="options" id="options" role="radiogroup" aria-label="选项"></div>
         <div class="actions">
           <button class="btn-ghost" id="nameBtn" type="button">修改姓名</button>
-          <button class="btn-primary" id="nextBtn" type="button" disabled>下一题</button>
+          <button class="btn-primary" id="nextBtn" type="button" disabled="">下一题</button>
         </div>
         <div class="notice hide" id="quizNotice"></div>
       </section>
@@ -403,12 +402,132 @@
     <button class="back" id="explainCloseBtn" type="button">关闭</button>
   </div>
 </div>
-
-<script>
-(function () {
+<script>(function () {
   "use strict";
 
-  // 由生成器注入：ws://<服务端IP>:<实际监听端口>
+  // ---------- 客户端完整性：启动时对自身 HTML 求 SHA-256 ----------
+  // 不同电脑/端口生成的客户端只有服务器地址字段不同：求哈希前去掉 var WS_URL 里的地址值，
+  // 得到规范文本（浏览器 DOM 序列化结果，换行统一为 \n、去掉末尾空白）。
+  // 服务端对模板做同样的处理并比对，任何其它改动（脚本、样式、页面结构）都会导致哈希不一致。
+  function canonicalClientSource() {
+    var html = document.documentElement.outerHTML;
+    // 运行期拼出标记，避免这段代码自身先被匹配到
+    var marker = "var " + "WS_URL = ";
+    var at = html.indexOf(marker);
+    if (at >= 0) {
+      var q1 = html.indexOf('"', at + marker.length);
+      var q2 = q1 >= 0 ? html.indexOf('";', q1 + 1) : -1;
+      // 去掉地址值本身（含右引号），只保留左引号与分号
+      if (q1 >= 0 && q2 >= 0) html = html.slice(0, q1 + 1) + html.slice(q2 + 1);
+    }
+    html = html.replace(/\r\n?/g, "\n").replace(/\s+$/, "");
+    // Chromium 解析器会在位于 body 结束标签前的最后一个脚本结束标签之后补一个换行文本节点，
+    // 这不是文件内容：仅去掉紧邻 body/html 结束标签的那一个换行，使各浏览器得到同一哈希。
+    // （若确实在源文件里多加换行，DOM 中会多出一个换行，不会被这里全部去掉，仍会被判为篡改。）
+    // 注意：脚本源码里不能出现字面的脚本结束标签（HTML 解析器不认 JS 注释/字符串），这里全部拼接得到。
+    var closeScript = "<" + "/script>";
+    var tailWithNewline = closeScript + "\n" + "<" + "/body>" + "<" + "/html>";
+    var tailPlain = closeScript + "<" + "/body>" + "<" + "/html>";
+    if (html.slice(-tailWithNewline.length) === tailWithNewline) {
+      html = html.slice(0, -tailWithNewline.length) + tailPlain;
+    }
+    return html;
+  }
+
+  function bytesToHex(bytes) {
+    var hex = "";
+    for (var i = 0; i < bytes.length; i++) hex += (bytes[i] < 16 ? "0" : "") + bytes[i].toString(16);
+    return hex;
+  }
+
+  function utf8Bytes(text) {
+    if (window.TextEncoder) return new TextEncoder().encode(text);
+    var out = [];
+    for (var i = 0; i < text.length; i++) {
+      var c = text.charCodeAt(i);
+      if (c < 0x80) out.push(c);
+      else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+      else if (c >= 0xd800 && c <= 0xdbff && i + 1 < text.length) {
+        var cp = 0x10000 + ((c - 0xd800) << 10) + (text.charCodeAt(++i) - 0xdc00);
+        out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+      } else out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+    }
+    return new Uint8Array(out);
+  }
+
+  var SHA256_K = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+  ];
+
+  // 纯 JS 的 SHA-256（浏览器不提供 crypto.subtle 时回退使用）
+  function sha256Bytes(bytes) {
+    var H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    var l = bytes.length;
+    var bitLen = l * 8;
+    var padded = new Uint8Array(((l + 9 + 63) >> 6) << 6);
+    padded.set(bytes);
+    padded[l] = 0x80;
+    var hi = Math.floor(bitLen / 0x100000000), lo = bitLen >>> 0;
+    var p = padded.length;
+    padded[p - 8] = (hi >>> 24) & 0xff; padded[p - 7] = (hi >>> 16) & 0xff;
+    padded[p - 6] = (hi >>> 8) & 0xff; padded[p - 5] = hi & 0xff;
+    padded[p - 4] = (lo >>> 24) & 0xff; padded[p - 3] = (lo >>> 16) & 0xff;
+    padded[p - 2] = (lo >>> 8) & 0xff; padded[p - 1] = lo & 0xff;
+    var W = new Array(64);
+    for (var off = 0; off < p; off += 64) {
+      var t;
+      for (t = 0; t < 16; t++) {
+        W[t] = (padded[off + t * 4] << 24) | (padded[off + t * 4 + 1] << 16) | (padded[off + t * 4 + 2] << 8) | padded[off + t * 4 + 3];
+      }
+      for (t = 16; t < 64; t++) {
+        var w15 = W[t - 15], w2 = W[t - 2];
+        var s0 = ((w15 >>> 7) | (w15 << 25)) ^ ((w15 >>> 18) | (w15 << 14)) ^ (w15 >>> 3);
+        var s1 = ((w2 >>> 17) | (w2 << 15)) ^ ((w2 >>> 19) | (w2 << 13)) ^ (w2 >>> 10);
+        W[t] = (W[t - 16] + s0 + W[t - 7] + s1) | 0;
+      }
+      var a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+      for (t = 0; t < 64; t++) {
+        var S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+        var ch = (e & f) ^ (~e & g);
+        var t1 = (h + S1 + ch + SHA256_K[t] + W[t]) | 0;
+        var S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+        var maj = (a & b) ^ (a & c) ^ (b & c);
+        var t2 = (S0 + maj) | 0;
+        h = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
+      }
+      H[0] = (H[0] + a) | 0; H[1] = (H[1] + b) | 0; H[2] = (H[2] + c) | 0; H[3] = (H[3] + d) | 0;
+      H[4] = (H[4] + e) | 0; H[5] = (H[5] + f) | 0; H[6] = (H[6] + g) | 0; H[7] = (H[7] + h) | 0;
+    }
+    var out = new Uint8Array(32);
+    for (var i = 0; i < 8; i++) {
+      out[i * 4] = (H[i] >>> 24) & 0xff; out[i * 4 + 1] = (H[i] >>> 16) & 0xff;
+      out[i * 4 + 2] = (H[i] >>> 8) & 0xff; out[i * 4 + 3] = H[i] & 0xff;
+    }
+    return out;
+  }
+
+  function computeClientHash() {
+    var subtle = window.crypto && window.crypto.subtle;
+    if (subtle && typeof subtle.digest === "function" && window.TextEncoder) {
+      return subtle.digest("SHA-256", new TextEncoder().encode(CLIENT_SOURCE_FOR_HASH)).then(function (buf) {
+        return bytesToHex(new Uint8Array(buf));
+      });
+    }
+    return Promise.resolve(bytesToHex(sha256Bytes(utf8Bytes(CLIENT_SOURCE_FOR_HASH))));
+  }
+
+  // 在 DOMContentLoaded 时（整个文档解析完成、脚本尚未改动任何 DOM）读取并保存：
+  // outerHTML 是浏览器对完整页面的规范化序列化结果；放在脚本之后、</body> 之前的内容也在其中。
+  var CLIENT_SOURCE_FOR_HASH = "";
+
+  // 由生成器注入：服务端地址与端口（ws 地址）
   var WS_URL = __WS_URL__;
 
   var els = {
@@ -493,7 +612,10 @@
     examRunning: false,      // 服务端考试是否正在进行中
     lastAnswers: [],         // 最近一轮的作答 [{id, answer}]，查看解析时上报
     askingExplanation: false,
-    fetchingQuestion: false
+    fetchingQuestion: false,
+    clientHash: "",          // 启动时对自身 HTML 求得的 SHA-256（已去掉服务器地址字段），随 hello 上报
+    connecting: false,       // 正在计算自身哈希/建立连接
+    integrityRejected: false // 服务端判定客户端被篡改并断开：停止重连并显示提示
   };
 
   // ---------- 小工具 ----------
@@ -686,7 +808,25 @@
   }
 
   function connect() {
+    if (state.integrityRejected) return; // 已被判定篡改：不再重连
     if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) return;
+    if (state.connecting) return;
+    state.connecting = true;
+    setConn("", "正在校验客户端…");
+    // 每次（重新）连接前都重新计算自身哈希并随 hello 上报，由服务端校验
+    computeClientHash().then(function (hash) {
+      state.connecting = false;
+      if (state.integrityRejected) return;
+      state.clientHash = hash;
+      openSocket(hash);
+    }, function () {
+      state.connecting = false;
+      setConn("offline", "客户端校验失败");
+      scheduleReconnect();
+    });
+  }
+
+  function openSocket(hash) {
     setConn("", "正在连接…");
     var ws;
     try {
@@ -701,7 +841,7 @@
       if (state.ws !== ws) return;
       state.connected = true;
       setConn("", "已连接，等待握手…");
-      ws.send(JSON.stringify({ type: "hello" }));
+      ws.send(JSON.stringify({ type: "hello", client_hash: hash }));
     };
     ws.onmessage = function (ev) {
       if (state.ws !== ws) return;
@@ -714,6 +854,12 @@
       state.connected = false;
       state.handshaken = false;
       setWaiting(false);
+      if (state.integrityRejected) {
+        // 服务端已判定“检测到客户端篡改，拒绝连接”并断开：不再重连
+        setConn("offline", TAMPER_MESSAGE);
+        showTamperOverlay();
+        return;
+      }
       setConn("offline", "连接已断开");
       if (!state.finished) {
         showNotice(state.started ? els.quizNotice : els.welcomeNotice, "与服务端的连接已断开，正在尝试重连…", "err");
@@ -722,6 +868,61 @@
     };
     ws.onerror = function () { /* onclose 会继续处理 */ };
   }
+
+  var TAMPER_MESSAGE = "检测到客户端篡改，拒绝连接";
+
+  // 服务端判定客户端被篡改：显示不可关闭的提示层，禁用所有作答入口，不再重连
+  function showTamperOverlay() {
+    stopTimer();
+    state.waiting = false;
+    state.retesting = false;
+    els.startBtn.disabled = true;
+    els.nextBtn.disabled = true;
+    els.retestBtn.disabled = true;
+    els.examRetestBtn.disabled = true;
+    els.examTitle.textContent = TAMPER_MESSAGE;
+    els.examDetail.textContent = "客户端文件与服务端校验的原始内容不一致，无法参加考试。请重新向老师获取原始的客户端 HTML 文件，不要修改其中的任何内容。";
+    els.examRetestBtn.classList.add("hide");
+    els.examExplainBtn.classList.add("hide");
+    els.examExplainHint.textContent = "";
+    els.examOverlay.classList.add("show");
+  }
+
+  // ---------- 禁用 F12 等开发者工具快捷键 ----------
+  // 屏蔽 F12 与 Ctrl+Shift+I / J / C / K；考试期间同时屏蔽查看源代码与保存页面的快捷键。
+  // 说明：这只是提高门槛的界面限制，不能替代上面的哈希校验（服务端会拒绝被篡改的客户端）。
+  function isDevToolsShortcut(ev) {
+    var key = ev.key || "";
+    var code = ev.keyCode || ev.which || 0;
+    if (key === "F12" || code === 123) return true;
+    if (ev.ctrlKey && ev.shiftKey) {
+      var lower = String(key).toLowerCase();
+      if (lower === "i" || lower === "j" || lower === "c" || lower === "k") return true;
+      if (code === 73 || code === 74 || code === 67 || code === 75) return true;
+    }
+    return false;
+  }
+  function isSourceShortcut(ev) {
+    if (ev.key === "F6" || ev.keyCode === 117) return true;
+    if (ev.ctrlKey && !ev.shiftKey && !ev.altKey) {
+      var lower = String(ev.key).toLowerCase();
+      if (lower === "u" || lower === "s" || lower === "p") return true;
+    }
+    return false;
+  }
+  window.addEventListener("keydown", function (ev) {
+    if (isDevToolsShortcut(ev) || (state.started && !state.finished && isSourceShortcut(ev))) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+      return false;
+    }
+  }, true);
+  window.addEventListener("contextmenu", function (ev) {
+    // 右键菜单里的“查看页面源代码/检查”入口同样屏蔽
+    ev.preventDefault();
+    return false;
+  });
 
   function handleMessage(msg) {
     switch (msg.type) {
@@ -862,6 +1063,13 @@
 
       case "error":
         state.waiting = false;
+        if (msg.code === "client_tampered") {
+          // 服务端判定客户端被篡改：立即锁定界面、提示并停止重连（随后服务端会断开连接）
+          state.integrityRejected = true;
+          state.examEnded = false;
+          showTamperOverlay();
+          return;
+        }
         handleError(msg.message || "请求失败", msg.code || "");
         break;
 
@@ -1301,8 +1509,15 @@
   });
 
   // ---------- 启动 ----------
-  connect();
-})();
-</script>
-</body>
-</html>
+  // 等整个文档解析完成再读取自身源码并连接：这样位于脚本之后（</body> 之前）的任何注入元素
+  // 也会进入 outerHTML，不会因为“脚本执行时解析器还没走到后面”而逃过哈希校验。
+  function bootstrap() {
+    if (!CLIENT_SOURCE_FOR_HASH) CLIENT_SOURCE_FOR_HASH = canonicalClientSource();
+    connect();
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", bootstrap);
+  } else {
+    bootstrap();
+  }
+})();</script></body></html>

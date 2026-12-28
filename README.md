@@ -107,12 +107,25 @@ python app.py
 7. 超过单次最长测试时间时，客户端立即收到 `exam_timeout` 并弹出“考试时间已到”提示层，计时停止、作答被禁止；提示层同样提供 **重新测试** 与 **返回主界面** 按钮。**只要本轮还有剩余次数，超时后依然可以重新测试**（服务端会清掉超时结束状态并重新计时）。
 8. 同一 IP 达到重测次数上限时，服务端返回 `code: "retest_limit"` 的错误，客户端回到欢迎页并明确显示次数上限原因，**同时把“开始答题”置灰**（重新打开页面也会在握手阶段直接置灰）：点了既不会进入题目，服务端也不会为它计时。老师重新开始新一轮时服务端会主动推送 `exam_started`，客户端自动恢复可点状态。
 9. 断线会自动重连；重连后不会重复弹出姓名输入框，也不再弹连接成功提示。
+10. 被服务端判定篡改时：页面提示“检测到客户端篡改，拒绝连接”，禁用所有作答入口、不再自动重连；需要向老师重新获取原始的客户端 HTML 文件。
+
+## 客户端完整性校验与快捷键限制
+
+- **自身哈希上报**：客户端启动时（`DOMContentLoaded`、脚本尚未改动任何 DOM 之前）读取自身 `document.documentElement.outerHTML`，**去掉 `var WS_URL` 里的服务器地址值**，换行统一为 `\n`、去掉末尾空白，得到规范文本并计算 SHA-256，在 `hello` 的 `client_hash` 字段上报。因此同一模板为不同服务器 IP / 端口生成的客户端哈希完全相同，只有其它内容（页面、样式、脚本）被改动时哈希才会变化。
+- **服务端校验**：服务端对内置模板注入占位地址后做完全相同的规范化并计算期望哈希（`app/client_builder.py` 的 `client_expected_hash()`）。收到 `hello` 时用常量时间比较校验 `client_hash`：
+  - 校验通过 → 正常返回 `handshake`；
+  - 缺失、格式不符或哈希不一致 → 返回 `{"type":"error","message":"检测到客户端篡改，拒绝连接","code":"client_tampered"}`，**随后由服务端主动断开该连接**（WebSocket 关闭码 1008）；该会话在客户端列表显示“已拒绝（篡改）”，不计测试次数、不开始计时、不能作答。
+  - 拒绝后即使同一连接补发正确哈希也不再恢复；**跳过 `hello` 直接发业务请求**同样会被判定篡改并断开；重复请求只会得到同一条拒绝错误。
+- **生效范围**：更新服务端后，旧版本生成的客户端 HTML 会被判为不一致而拒绝，请用新版服务端重新生成客户端并下发给考生；只改 IP/端口的同名重新生成不受影响。
+- **浏览器差异**：Chromium 内核（Edge，实测 147）在序列化位于 `body` 末尾的脚本后会多补一个换行文本节点，客户端规范化时只去掉紧邻 `body/html` 结束标签的这一个换行；若在源文件中真的多加换行，DOM 里会多出换行仍会被判为篡改。算法依赖浏览器对 HTML 的标准化序列化，**已在 Edge 实测；Chrome 同内核预期一致；Firefox 尚未实测**，建议统一使用 Edge / Chrome 打开客户端。
+- **禁用 F12**：客户端在 `window` 的捕获阶段监听 `keydown`，对 **F12** 与 **Ctrl+Shift+I / J / C / K** 调用 `preventDefault()` 并停止传播；考试作答期间额外屏蔽 **Ctrl+U / Ctrl+S / Ctrl+P / F6**（查看源代码、保存、打印）；并屏蔽页面右键菜单。普通按键（字母、数字、Tab/Enter 等）不受影响。
+  - 这属于提高门槛的界面限制，**不能真正禁用浏览器自带的开发者工具**（浏览器级快捷键/菜单不受网页控制）；真正的防线是上面的服务端哈希校验——用开发者工具或其它方式改动客户端内容后，哈希不一致会被服务端拒绝并断开。
 
 ## WebSocket 协议（JSON 文本）
 
 | 方向 | type | 说明 |
 |---|---|---|
-| C→S | `hello` | 连接后立即发送 |
+| C→S | `hello` | `{type:"hello", client_hash}`；连接后立即发送，`client_hash` 为去掉服务器地址字段后的客户端 HTML 的 SHA-256（64 位十六进制小写）。缺失或与期望不一致时返回 `code:"client_tampered"` 并被断开 |
 | S→C | `handshake` | `{type, message, client_ip, name, ...限制字段}`；`name` 为该 IP 在本场考试中已填过的姓名（无则为空串） |
 | C→S | `get_limits` | 查询剩余次数与剩余时间，返回 `limits` |
 | S→C | `limits` | `{type:"limits", max_attempts, used_attempts, remaining_attempts, max_exam_minutes, remaining_seconds, timed_out, finished, running, show_explanation, show_explanation_when_attempts_exhausted, explanation_available}` |
@@ -132,7 +145,7 @@ python app.py
 | S→C | `exam_stopped` | `{type:"exam_stopped", message:"考试已停止", ...限制字段}`；老师点击“停止考试”时主动推送给所有在线客户端，客户端据此把主界面切为“考试已结束” |
 | S→C | `exam_timeout` | `{type:"exam_timeout", message:"考试时间已到", elapsed_ms, ...限制字段}`；达到单次考试最长时长后主动推送，含剩余次数供客户端判断能否重测 |
 | S→C | `exam_started` | `{type:"exam_started", message:"考试已开始", name, ...限制字段}`；老师点击“开始考试”时推送给在线客户端，用于恢复被置灰的“开始答题”并刷新剩余次数 |
-| S→C | `error` | `{type:"error", message}`；达到同一 IP 重测上限时额外带 `code:"retest_limit"` |
+| S→C | `error` | `{type:"error", message}`；达到同一 IP 重测上限时额外带 `code:"retest_limit"`；客户端哈希校验不通过时带 `code:"client_tampered"`、`message:"检测到客户端篡改，拒绝连接"`，随后服务端断开连接（关闭码 1008） |
 
 限制字段：`max_attempts`（0=不限）、`used_attempts`、`remaining_attempts`（`null`=不限）、`max_exam_minutes`（0=不限）、`remaining_seconds`（`null`=不限）、`timed_out`、`finished`、`running`、`show_explanation`（是否允许在考试结束后查看解析）、`show_explanation_when_attempts_exhausted`（是否允许次数用完后查看解析）、`explanation_available`（服务端按当前会话实时判定的“现在可否查看解析”，各响应携带上述限制字段的载荷均含这三项）。客户端只用 `remaining_seconds` 显示倒计时，实际结束仍由服务端判定并主动推送。
 
@@ -170,6 +183,7 @@ python -m unittest discover -s tests -v     # 核心逻辑 + Qt 真实 WebSocket
 - `tests/test_qt_e2e.py`：Qt 主窗口 + 真实 WebSocket 连接，覆盖未开始拦截、逐题请求、不泄露答案、提交计分、实时表格、重复提交、非法 JSON、切换端口重启。
 - `tests/test_ui_features.py`：两页布局（`QStackedWidget` 页面归属与切换）、全部 `QSpinBox` 去箭头、限制设置保存/载入/同步与“恢复不限制”、同一 IP 合并为一行、重测超限显示“次数已用完”、停止考试主动推送 `exam_stopped`、定时器主动推送 `exam_timeout` 及表格“已超时”、同一 IP 重测超限拦截；深色原生调色板下强制浅色主题、下拉项前景/背景色、分组标题标准粗体 700。
 - `tests/test_grades_and_banks.py`：成绩导出（xlsx 结构/表头/分数与时间为数值、超时与未交卷的占位、公式注入防护、写入失败不破坏旧文件；按钮位置、空状态提示、取消不写文件、点击导出后的真实文件内容与“已交卷排前”顺序、同一 IP 只导出一次、失败提示）；题库自动识别（启动扫描 `questions/`、忽略非 json 与子目录、旧配置失效自动回退、外部放入/删除/原地修改自动刷新下拉列表与当前题库、新增别的题库不打断考试、导入=复制到 `questions/` 且非法不复制/同名不同内容自动改名/相同内容跳过、删除选中需确认且只删文件夹内文件、记住上次选择）。
+- `tests/test_integrity.py`：客户端完整性校验（规范化哈希对任何 IP/端口一致、只去掉地址字段、其它编辑均改变哈希；模板脚本把自身哈希放进 `hello`、被拒后锁定界面不重连、纯 JS SHA-256 回退与 Node crypto 对拍；服务端正确哈希握手、错误/缺失/类型错误一律返回“检测到客户端篡改，拒绝连接”并标记篡改、被拒后任何请求都不恢复；真实 Qt WebSocket 连接收到拒绝消息后被服务端断开且列表显示“已拒绝（篡改）”，正常客户端不受影响）。
 - `tests/test_browser_e2e.py` + `tests/browser_e2e.js`：Edge headless + CDP 打开生成的 HTML，真实触发 alert/prompt，验证握手弹窗、姓名输入、开始答题、逐题作答、按钮变“提交答案”、结果居中显示。
 - `tests/browser_retest_e2e.js`（同一文件中的 `test_real_browser_retest_and_limits`）：真实浏览器验证同一 IP 免重复姓名、欢迎页与结果页的剩余次数、顶部剩余时间倒计时、点击“重新测试”直接进入第二轮、次数用尽后按钮禁用。需要本机有 Edge 与 Node 22+。
 - `tests/browser_order_and_exhaust_e2e.js`（同一文件中的 `test_real_browser_shuffle_and_exhausted_restart`）：真实浏览器验证打乱出题顺序（题号仍 1..N 递增、题目内容顺序改变），以及次数用完后刷新页面“开始答题”置灰、无倒计时、等待后仍不进入答题。

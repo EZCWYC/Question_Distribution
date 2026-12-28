@@ -6,7 +6,7 @@ from typing import Any
 
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtNetwork import QHostAddress
-from PySide6.QtWebSockets import QWebSocket, QWebSocketServer
+from PySide6.QtWebSockets import QWebSocket, QWebSocketProtocol, QWebSocketServer
 
 
 class WebSocketBridge(QObject):
@@ -123,6 +123,17 @@ class WebSocketBridge(QObject):
         try:
             sock.sendTextMessage(json.dumps(payload, ensure_ascii=False))
         except RuntimeError:
+            return False
+        return True
+
+    def close_client(self, cid: str, code: int = 1008, reason: str = "client_tampered") -> bool:
+        """向指定客户端发送 WebSocket 关闭帧并断开（已排队的文本消息会先发出）。"""
+        sock = self._clients.get(cid)
+        if sock is None:
+            return False
+        try:
+            sock.close(QWebSocketProtocol.CloseCode(code), reason)
+        except (RuntimeError, TypeError, ValueError):
             return False
         return True
 

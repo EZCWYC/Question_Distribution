@@ -25,6 +25,7 @@ from openpyxl import load_workbook
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 import app.grades as grades_module
+from app.client_builder import client_expected_hash
 from app.grades import (
     COLUMNS,
     STATUS_ANSWERING,
@@ -236,9 +237,14 @@ class GradeExportUiTests(_QtCase):
         self.patch.stop()
         self.tmp.cleanup()
 
+    def _hello(self, svc, cid: str, ip: str):
+        """模拟真实客户端连接后先发带自身哈希的 hello（服务端启用完整性校验）。"""
+        return svc.handle(cid, ip, {"type": "hello", "client_hash": client_expected_hash()})[0][1]
+
     def _submit(self, svc, cid: str, ip: str, name: str, right: int, now: float | None = None):
         qs = self.win._questions
         svc.client_connected(cid, ip)
+        self.assertEqual(self._hello(svc, cid, ip)["type"], "handshake")
         svc.handle(cid, ip, {"type": "set_name", "name": name}, now=now)
         for i in range(1, len(qs) + 1):
             svc.handle(cid, ip, {"type": "get_question", "index": i}, now=now)
@@ -274,6 +280,7 @@ class GradeExportUiTests(_QtCase):
         self.assertEqual(self._submit(svc, "c1", "10.0.0.5", "张三", 3)["score"], 15)
         self.assertEqual(self._submit(svc, "c2", "10.0.0.6", "李四", 5)["score"], 25)
         svc.client_connected("c3", "10.0.0.7")
+        self.assertEqual(self._hello(svc, "c3", "10.0.0.7")["type"], "handshake")
         svc.handle("c3", "10.0.0.7", {"type": "set_name", "name": "王五"})
         svc.handle("c3", "10.0.0.7", {"type": "get_question", "index": 1})
         svc.handle("c3", "10.0.0.7", {"type": "get_question", "index": 2})
@@ -322,10 +329,13 @@ class GradeExportUiTests(_QtCase):
         svc = self.win.service
         svc.start_exam(self.win._questions, 5)
         svc.client_connected("old", "10.0.0.5")
+        self._hello(svc, "old", "10.0.0.5")
         svc.handle("old", "10.0.0.5", {"type": "set_name", "name": "张三"})
         svc.client_disconnected("old")
         svc.client_connected("new", "10.0.0.5")  # 同一 IP 刷新：新会话继承作答进度
+        self._hello(svc, "new", "10.0.0.5")
         svc.client_connected("gone", "10.0.0.9")
+        self._hello(svc, "gone", "10.0.0.9")
         svc.handle("gone", "10.0.0.9", {"type": "set_name", "name": "赵六"})
         svc.handle("gone", "10.0.0.9", {"type": "get_question", "index": 1})
         svc.client_disconnected("gone")

@@ -6,6 +6,7 @@ Qt 层调用 handle()/client_connected()/client_disconnected()/check_timeouts()�
 """
 from __future__ import annotations
 
+import hmac
 import time
 import random
 from dataclasses import dataclass, field
@@ -16,6 +17,7 @@ from .questions import explanation_question, public_question
 NOT_STARTED = "考试未开始"
 TIME_UP = "考试时间已到"
 EXAM_STOPPED = "考试已停止"
+CLIENT_TAMPERED = "检测到客户端篡改，拒绝连接"
 
 
 @dataclass
@@ -35,6 +37,8 @@ class ClientSession:
     attempt_counted: bool = False   # 本轮是否已计入该 IP 的测试次数
     timed_out: bool = False         # 是否因超时被强制结束
     rejected: bool = False          # 是否因为超过该 IP 的重测次数而被拒绝
+    tampered: bool = False          # 是否因客户端哈希校验不通过（篡改）被拒绝并断开
+    verified: bool = False          # 是否已通过 hello 的客户端哈希校验（仅在服务端启用校验时有意义）
     order: list[int] = field(default_factory=list)  # 该考生本轮题目顺序（state.questions 下标）
     answers: dict[Any, str] = field(default_factory=dict)  # 本轮提交的答案：题目 id -> 考生所选
 
@@ -55,6 +59,7 @@ class ClientSession:
             "attempt_counted": self.attempt_counted,
             "timed_out": self.timed_out,
             "rejected": self.rejected,
+            "tampered": self.tampered,
         }
 
 
@@ -96,11 +101,15 @@ class ExamService:
         questions: list[dict[str, Any]] | None = None,
         points_per_question: int = 1,
         on_sessions_changed: Callable[[], None] | None = None,
+        expected_client_hash: str | None = None,
     ) -> None:
         self.state = ExamState(
             questions=list(questions or []),
             points_per_question=points_per_question,
         )
+        # 期望的客户端哈希（去掉服务器地址字段后的规范化 HTML 的 SHA-256）。
+        # 为 None 时不校验（仅用于不涉及传输层的单元测试）；实际服务端由 MainWindow 传入。
+        self.expected_client_hash = expected_client_hash.strip().lower() if isinstance(expected_client_hash, str) and expected_client_hash.strip() else None
         self.sessions: dict[str, ClientSession] = {}
         self._on_sessions_changed = on_sessions_changed
         # 本轮考试各 IP 已开始的测试次数；start_exam() 开启新一轮时清空
@@ -399,7 +408,33 @@ class ExamService:
         if not isinstance(mtype, str):
             return [(client_id, self._error("消息缺少 type 字段"))]
 
+        # 客户端完整性校验：启用后，任何未通过 hello 哈希校验的会话都不能继续（含跳过 hello 直接发请求）
+        if self.expected_client_hash is not None and mtype != "hello":
+            if s.tampered:
+                return [(client_id, self._tampered_error())]
+            if not s.verified:
+                s.tampered = True
+                self._changed()
+                return [(client_id, self._tampered_error())]
+
         if mtype == "hello":
+            if self.expected_client_hash is not None:
+                if s.tampered:
+                    # 已被判定篡改并拒绝的会话：即使补发正确哈希也不恢复
+                    return [(client_id, self._tampered_error())]
+                supplied = message.get("client_hash")
+                supplied = supplied.strip().lower() if isinstance(supplied, str) else ""
+                # hmac.compare_digest：常量时间比较，避免计时侧信道
+                if not supplied or not hmac.compare_digest(supplied, self.expected_client_hash):
+                    # 哈希不对：标记为篡改并拒绝；调用方（MainWindow）收到 code=client_tampered 后断开连接
+                    s.tampered = True
+                    s.verified = False
+                    s.started_at = None
+                    s.finished = False
+                    self._changed()
+                    return [(client_id, self._tampered_error())]
+                s.verified = True
+                s.tampered = False
             payload: dict[str, Any] = {
                 "type": "handshake",
                 "message": "握手成功",
@@ -459,6 +494,9 @@ class ExamService:
         if code:
             payload["code"] = code
         return payload
+
+    def _tampered_error(self) -> dict[str, Any]:
+        return self._error(CLIENT_TAMPERED, "client_tampered")
 
     def _retest_limit_error(self) -> dict[str, Any]:
         limit = self.state.max_attempts_per_ip

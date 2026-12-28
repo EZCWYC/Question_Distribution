@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .client_builder import generate_client
+from .client_builder import client_expected_hash, generate_client
 from .config import load_config, save_config
 from .grades import (
     FILE_PREFIX,
@@ -191,7 +191,8 @@ class MainWindow(QMainWindow):
 
         self._config_path = config_path or (data_dir() / "config.json")
         self.cfg: dict[str, Any] = load_config(self._config_path)
-        self.service = ExamService(on_sessions_changed=self.refresh_table)
+        # 客户端完整性校验：期望哈希由内置模板（去掉服务器地址字段后）计算，客户端 hello 上报的哈希必须一致
+        self.service = ExamService(on_sessions_changed=self.refresh_table, expected_client_hash=client_expected_hash())
         self.bridge = WebSocketBridge(self)
         self.bridge.clientConnected.connect(self._on_client_connected)
         self.bridge.clientDisconnected.connect(self._on_client_disconnected)
@@ -1073,6 +1074,14 @@ class MainWindow(QMainWindow):
     def _on_message(self, cid: str, ip: str, payload: Any) -> None:
         for target, reply in self.service.handle(cid, ip, payload):
             self.bridge.send_json(target, reply)
+            if isinstance(reply, dict) and reply.get("type") == "error" and reply.get("code") == "client_tampered":
+                # 客户端哈希校验不通过：已回复“检测到客户端篡改，拒绝连接”，随即断开该连接
+                self._reject_tampered_client(cid, ip)
+
+    def _reject_tampered_client(self, cid: str, ip: str) -> None:
+        self.bridge.close_client(cid, 1008, "client_tampered")
+        self._set_status(f"已拒绝客户端 {ip}：检测到客户端篡改，拒绝连接（已断开）")
+        self.refresh_table()
 
     # ------------------------------------------------------------------ 表格刷新
     def _visible_sessions(self) -> list[Any]:
@@ -1086,7 +1095,12 @@ class MainWindow(QMainWindow):
         """把会话换算成界面/导出共用的状态文字、进度与分数。"""
         total_q = self.service.state.total
         running = self.service.state.running
-        if s.rejected:
+        if getattr(s, "tampered", False):
+            status = "已拒绝（篡改）"
+            progress = "—"
+            score = "—"
+            color = QColor("#b42318")
+        elif s.rejected:
             status = STATUS_REJECTED
             progress = "—"
             score = "—"
@@ -1122,7 +1136,7 @@ class MainWindow(QMainWindow):
         rows = self._visible_sessions()
 
         # 当前测试人：优先显示正在答题的人，其次是最近提交/最近开始的人
-        active = [s for s in rows if s.connected and not s.finished and s.started_at is not None]
+        active = [s for s in rows if s.connected and not s.finished and not getattr(s, "tampered", False) and s.started_at is not None]
         if active:
             cur = max(active, key=lambda s: s.started_at or 0)
             self.dash_title.setText(f"当前测试人：{cur.name or '未填写姓名'}")
