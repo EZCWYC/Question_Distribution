@@ -19,13 +19,22 @@ Question_Distribution/
 │  ├─ client_builder.py      把服务端 IP 与端口注入模板并生成 HTML
 │  ├─ netinfo.py             扫描本机内网 IP
 │  ├─ config.py / paths.py   配置读写与路径解析
-├─ questions/                示例题库（JSON，文件名带“(样例题目)”标记）
+│  ├─ grades.py              成绩导出：生成 Excel（.xlsx）成绩表
+├─ questions/                题库文件夹：放在里面的 *.json 自动识别（内置两份示例题库）
 ├─ LICENSE                   开源许可协议（MITNC-1.0）
-├─ generated/                生成的客户端 HTML 输出目录
+├─ generated/                生成的客户端 HTML、默认导出的成绩表输出目录
 ├─ data/config.json          运行配置（自动创建）
 ├─ dist/                      打包产物（不纳入版本控制，由 build.bat 生成）
 └─ tests/                    单元测试、Qt 端到端、真实浏览器端到端
 ```
+
+## 安装依赖
+
+```powershell
+pip install -r requirements.txt
+```
+
+需要 `PySide6` 与 `openpyxl`（导出成绩为 `.xlsx`）；自行打包还需要 `pyinstaller`。
 
 ## 运行服务端
 
@@ -35,12 +44,16 @@ Question_Distribution/
 python app.py
 ```
 
-- 首次启动会自动导入 `questions/` 下的示例题库，并扫描本机内网 IP 保存到 `data/config.json`。
+- 首次启动会扫描本机内网 IP 保存到 `data/config.json`；题库直接读取 `questions/` 文件夹，**把 `*.json` 题库放进去就会自动识别**，无需手动导入。
 - 默认监听 `0.0.0.0:7891`，可在界面修改端口后点击“应用并重启监听”（监听失败会自动提示并恢复原端口）。
 - 界面左侧为导航，右侧内容分成 **两个页面**（点击左侧“管理页面” / “设置”切换）：
   - **管理页面**：
     - **考试控制**：设置每题分数；点击 **开始考试** 后才允许下发题目，未开始时所有题目相关请求返回 `{"type":"error","message":"考试未开始"}`；再次点击按钮变为 **停止考试**，服务端会立即向所有在线客户端推送 `exam_stopped`（客户端马上显示“考试已停止”，无需等下一次请求）。
-- **题库管理**：可多选导入 JSON 题目文件；用下拉框选择当前要下发的文件；“开始考试”后切换文件会自动结束本轮考试。**打开题目文件夹** 按钮会直接在资源管理器中打开 `questions/`，方便放入或编辑 JSON 题库。内置的两份题库文件名分别为 `信息技术基础(样例题目).json` 与 `网络与安全(样例题目).json`，方便与自己的正式题库区分。
+- **题库管理**：题库来源就是 `questions/` 文件夹，放在里面的 `*.json` 会被自动识别并出现在下拉框（按文件名排序）——启动时扫描整个文件夹；运行中通过文件监听自动感知放入、删除、改名或修改，**不需要手动导入**。用下拉框选择当前要下发的文件；“开始考试”后切换文件会自动结束本轮考试（文件夹里新增别的题库但当前题库未变时不会打断考试；当前题库被修改或删除会自动重新加载/切换）。
+  - **导入题目文件**：选择外部 JSON 题库并**复制到 `questions/` 文件夹**（不是只登记路径），复制后自动出现在下拉框。复制前先校验格式，非法文件不会复制；同名同内容自动跳过；同名但内容不同时自动改名为 `原名 (2).json`，不覆盖已有题库；原文件保留在原处。
+  - **删除选中**：从 `questions/` 文件夹删除当前选中的题库文件（会先确认），下拉列表随即自动更新；仅能删除该文件夹内的题库，不会误删导入前的外部原文件。
+  - **打开题目文件夹**：直接在资源管理器中打开 `questions/`，方便直接放入或编辑 JSON 题库。内置的两份题库文件名分别为 `信息技术基础(样例题目).json` 与 `网络与安全(样例题目).json`，方便与自己的正式题库区分。
+  - **导出成绩**：位于“客户端列表”下方的 **导出成绩** 按钮，把当前一轮的成绩导出为 Excel 工作簿（`.xlsx`），默认保存到 `generated/成绩表_日期_时间.xlsx`，可另选路径与文件名。表格首行是标题（题库名 + “考试成绩表”），第二行是导出时间、考生人数、已交卷/已结束人数，第三行是表头，第 4 行起每位考生一行（与客户端列表一致，同一 IP 只导出最后一行）：**序号、姓名、客户端 IP、状态、分数、答对题数、总题数、每题分数、测试进度、开始时间、提交/结束时间、用时、客户端会话 ID**。已交卷/已超时的考生排前面，分数与答对题数为数值、可直接在 Excel 中排序求和；未交卷（答题中/等待开始/已连接/已断开）或被拒绝的考生不导出分数，用 `—` 占位。没有考生记录时提示暂无可导出的成绩；取消保存不写文件；写入失败（无权限、文件被占用等）会提示原因且不破坏已有文件；导出成功后可点“打开成绩表”直接打开。考生姓名按纯文本写入，以 `=`、`+`、`-`、`@` 开头也不会被当成公式。
     - **生成客户端 HTML**：把当前选择的 IP 和**实际监听端口**写入 `generated/client_<IP>_<端口>.html`，将该文件发给学生用 Edge/Chrome/Firefox 打开即可。
     - **实时状态**：显示当前测试人、在线/已提交人数，以及每个客户端的姓名、IP、进度（如 `5/5`）、状态（已连接 / 等待开始 / 答题中 / 已结束 / 已超时 / 次数已用完 / 已断开）、分数（`分数：N`）。**同一 IP 只占一行**：刷新页面或断线重连产生的多个连接会合并显示，并展示该 IP 最后一次的状态。
   - **设置页面**：
@@ -75,7 +88,7 @@ python app.py
 
 - 顶层为非空数组；每题必须有 `id`、`question`、`options`、`answer`，`answer` 必须是 `options` 之一，`id` 不能重复，至少 2 个不重复选项。
 - `explanation` 为可选字段，用于保存题目解析；缺失或不是字符串时按空字符串处理，客户端显示“（暂无解析）”。
-- 格式错误时导入会被拒绝并给出中文原因。
+- 格式错误的题库文件不会被导入复制；若直接放进 `questions/`，下拉列表仍会列出它，选中时会提示无法加载的具体原因且不允许开始考试。
 - 服务端下发给客户端的题目都经过 `public_question()`，只含 `id / question / options`，**不含 `answer` 与 `explanation`**；仅在教师结束考试、解析开关开启后，才通过 `explanation` 消息下发答案与解析。
 
 ## 客户端交互
@@ -135,10 +148,11 @@ python app.py
 
 ## 打包（单文件 exe）
 
-直接双击或执行 `build.bat`，产物为 `dist\QuestionDistributionServer.exe`（PyInstaller `--onefile --windowed`，约 45 MB，内置 PySide6 界面、客户端 HTML 模板与示例题库）。
+直接双击或执行 `build.bat`，产物为 `dist\QuestionDistributionServer.exe`（PyInstaller `--onefile --windowed`，约 48 MB，内置 PySide6 界面、openpyxl、客户端 HTML 模板与示例题库）。
 
 - **`dist/` 已加入 `.gitignore`，不进版本库**：仓库只保存源码与构建脚本，exe 通过 GitHub Releases 发布（见下方说明），避免每次提交都把 45 MB 的二进制塞进 Git 历史。
-- 运行时首次启动会把内置示例题库释放到 exe 同目录的 `questions\`，配置写入 `data\config.json`，生成的客户端 HTML 输出到 `generated\`。
+- 运行时首次启动会把内置示例题库释放到 exe 同目录的 `questions\`，配置写入 `data\config.json`，生成的客户端 HTML 与默认导出的成绩表输出到 `generated\`。
+- 题库文件夹就在 exe 旁边的 `questions\`：把自己的 `*.json` 放进去会自动识别，无需导入；`data\config.json` 里的旧路径在换电脑后会自动忽略并改用文件夹中实际存在的题库。
 - exe 支持与源码相同的参数：`--port 9000`、`--no-autostart`。
 - 手工打包等价命令见 `build.bat`；`app/paths.py` 中 frozen 模式通过 `_MEIPASS` 读取内置资源。
 
@@ -154,7 +168,8 @@ python -m unittest discover -s tests -v     # 核心逻辑 + Qt 真实 WebSocket
 
 - `tests/test_core.py`：题库校验、A-e（去答案）、`explanation` 字段与 `explanation_question()`、`get_explanation` 的四种状态（开关关闭 / 考试进行中 / 交卷后结束 / 未交卷时采用上报答案）、配置（含新限制键默认/非法回退）、`ExamService` 状态机与计分（含 `stop_exam` 通知、同一 IP 重测次数限制、按会话计时的超时结束）、HTML 生成。
 - `tests/test_qt_e2e.py`：Qt 主窗口 + 真实 WebSocket 连接，覆盖未开始拦截、逐题请求、不泄露答案、提交计分、实时表格、重复提交、非法 JSON、切换端口重启。
-- `tests/test_ui_features.py`：两页布局（`QStackedWidget` 页面归属与切换）、全部 `QSpinBox` 去箭头、限制设置保存/载入/同步与“恢复不限制”、同一 IP 合并为一行、重测超限显示“次数已用完”、停止考试主动推送 `exam_stopped`、定时器主动推送 `exam_timeout` 及表格“已超时”、同一 IP 重测超限拦截。
+- `tests/test_ui_features.py`：两页布局（`QStackedWidget` 页面归属与切换）、全部 `QSpinBox` 去箭头、限制设置保存/载入/同步与“恢复不限制”、同一 IP 合并为一行、重测超限显示“次数已用完”、停止考试主动推送 `exam_stopped`、定时器主动推送 `exam_timeout` 及表格“已超时”、同一 IP 重测超限拦截；深色原生调色板下强制浅色主题、下拉项前景/背景色、分组标题标准粗体 700。
+- `tests/test_grades_and_banks.py`：成绩导出（xlsx 结构/表头/分数与时间为数值、超时与未交卷的占位、公式注入防护、写入失败不破坏旧文件；按钮位置、空状态提示、取消不写文件、点击导出后的真实文件内容与“已交卷排前”顺序、同一 IP 只导出一次、失败提示）；题库自动识别（启动扫描 `questions/`、忽略非 json 与子目录、旧配置失效自动回退、外部放入/删除/原地修改自动刷新下拉列表与当前题库、新增别的题库不打断考试、导入=复制到 `questions/` 且非法不复制/同名不同内容自动改名/相同内容跳过、删除选中需确认且只删文件夹内文件、记住上次选择）。
 - `tests/test_browser_e2e.py` + `tests/browser_e2e.js`：Edge headless + CDP 打开生成的 HTML，真实触发 alert/prompt，验证握手弹窗、姓名输入、开始答题、逐题作答、按钮变“提交答案”、结果居中显示。
 - `tests/browser_retest_e2e.js`（同一文件中的 `test_real_browser_retest_and_limits`）：真实浏览器验证同一 IP 免重复姓名、欢迎页与结果页的剩余次数、顶部剩余时间倒计时、点击“重新测试”直接进入第二轮、次数用尽后按钮禁用。需要本机有 Edge 与 Node 22+。
 - `tests/browser_order_and_exhaust_e2e.js`（同一文件中的 `test_real_browser_shuffle_and_exhausted_restart`）：真实浏览器验证打乱出题顺序（题号仍 1..N 递增、题目内容顺序改变），以及次数用完后刷新页面“开始答题”置灰、无倒计时、等待后仍不进入答题。

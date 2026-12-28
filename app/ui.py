@@ -1,10 +1,13 @@
 """服务端主窗口：管理页面（考试控制、题库管理、实时状态）与设置页面（网络与限制）。"""
 from __future__ import annotations
 
+import shutil
+from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtCore import QFileSystemWatcher, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -33,6 +36,19 @@ from PySide6.QtWidgets import (
 
 from .client_builder import generate_client
 from .config import load_config, save_config
+from .grades import (
+    FILE_PREFIX,
+    FILE_SUFFIX,
+    STATUS_ANSWERING,
+    STATUS_CONNECTED,
+    STATUS_DISCONNECTED,
+    STATUS_FINISHED,
+    STATUS_REJECTED,
+    STATUS_TIMEOUT,
+    STATUS_WAITING,
+    GradeRecord,
+    write_grades_xlsx,
+)
 from .netinfo import scan_lan_ips
 from .paths import data_dir, generated_dir, questions_dir
 from .questions import QuestionFileError, load_questions
@@ -183,6 +199,7 @@ class MainWindow(QMainWindow):
         self.bridge.protocolError.connect(lambda cid, msg: self._set_status(f"客户端 {cid}：{msg}"))
 
         self._questions: list[dict[str, Any]] = []
+        self._active_signature: tuple[str, int, int] | None = None
         self._listening = False
         self._row_ids: list[str] = []
 
@@ -195,6 +212,14 @@ class MainWindow(QMainWindow):
         self._timeout_timer.setInterval(500)
         self._timeout_timer.timeout.connect(self._check_timeouts)
         self._timeout_timer.start()
+        # 监听 questions 文件夹：外部放入/删除/改名题库后自动刷新下拉列表，无需手动导入
+        self._dir_watcher = QFileSystemWatcher(self)
+        self._dir_watcher.directoryChanged.connect(self._on_questions_dir_changed)
+        self._dir_refresh_timer = QTimer(self)
+        self._dir_refresh_timer.setSingleShot(True)
+        self._dir_refresh_timer.setInterval(200)
+        self._dir_refresh_timer.timeout.connect(self._refresh_from_questions_dir)
+        self._watch_questions_dir()
 
         if auto_start:
             if initial_port is not None:
@@ -333,8 +358,10 @@ class MainWindow(QMainWindow):
         bank.addLayout(row3)
         row4 = QHBoxLayout()
         self.btn_import = QPushButton("导入题目文件")
+        self.btn_import.setToolTip("选择 JSON 题库文件并复制到 questions 文件夹；放入该文件夹的题库会自动识别")
         self.btn_import.clicked.connect(self._import_files)
-        self.btn_remove = QPushButton("移除选中")
+        self.btn_remove = QPushButton("删除选中")
+        self.btn_remove.setToolTip("从 questions 文件夹删除当前选中的题目文件（删除前会确认）")
         self.btn_remove.clicked.connect(self._remove_file)
         self.btn_open_dir = QPushButton("打开题目文件夹")
         self.btn_open_dir.setToolTip("在文件管理器中打开题目文件夹，可直接放入或编辑 JSON 题库")
@@ -385,6 +412,15 @@ class MainWindow(QMainWindow):
         self.table.verticalHeader().setDefaultSectionSize(34)
         table_layout.addWidget(self.table)
         right.addWidget(table_box, 1)
+
+        # 成绩导出：把当前一轮的成绩写成 Excel（.xlsx）表格
+        export_row = QHBoxLayout()
+        self.btn_export = QPushButton("导出成绩")
+        self.btn_export.setToolTip("把当前考试成绩导出为 Excel 表格（.xlsx）")
+        self.btn_export.clicked.connect(self._export_grades)
+        export_row.addWidget(self.btn_export)
+        export_row.addStretch(1)
+        right.addLayout(export_row)
         return page
 
     def _build_settings_page(self) -> QWidget:
@@ -722,8 +758,68 @@ class MainWindow(QMainWindow):
         self._set_status(f"已切换端口并重启监听：{self.bridge.port()}，考试状态已重置，请重新生成客户端 HTML")
 
     # ------------------------------------------------------------------ 题库
+    # 题库来源就是 questions 文件夹：放在里面的 *.json 会被自动识别（启动时扫描 +
+    # 运行中监听文件夹变化），不需要手动导入。“导入题目文件”只是把外部文件复制进来。
+    def _questions_dir_path(self) -> Path:
+        """题目文件夹：优先用已存在的 questions/，不存在则创建。"""
+        target = questions_dir()
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return Path.home()
+        return target
+
+    def _scan_question_files(self) -> list[str]:
+        """扫描 questions 文件夹下所有 .json 文件（按文件名排序），返回绝对路径。"""
+        folder = questions_dir()
+        if not folder.is_dir():
+            return []
+        try:
+            found = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".json"]
+        except OSError:
+            return []
+        return [str(p.resolve()) for p in sorted(found, key=lambda p: p.name.lower())]
+
+    def _watch_questions_dir(self) -> None:
+        """确保正在监听 questions 文件夹（文件夹被删除重建后重新加入监听）。"""
+        folder = questions_dir()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return
+        watched = self._dir_watcher.directories()
+        path = str(folder)
+        if path not in watched:
+            for old in watched:
+                self._dir_watcher.removePath(old)
+            self._dir_watcher.addPath(path)
+
+    def _on_questions_dir_changed(self, _path: str = "") -> None:
+        # 文件复制/删除往往连续触发多次事件，稍作合并后再刷新
+        self._dir_refresh_timer.start()
+
+    def _refresh_from_questions_dir(self) -> None:
+        """文件夹内容变化：有增删改时自动刷新下拉列表与当前题库。"""
+        self._watch_questions_dir()
+        files = self._scan_question_files()
+        if files == list(self.cfg.get("files", [])):
+            # 列表没变时仍检查当前文件是否被原地修改（mtime/大小变化）
+            active = self.cfg.get("active_file", "")
+            if self._file_signature(active) == self._active_signature:
+                return
+        self._reload_file_choices()
+
+    @staticmethod
+    def _file_signature(path: str) -> tuple[str, int, int] | None:
+        try:
+            st = Path(path).stat()
+        except OSError:
+            return None
+        return (str(Path(path).resolve()), int(st.st_mtime_ns), int(st.st_size))
+
     def _reload_file_choices(self) -> None:
-        files = [f for f in self.cfg.get("files", []) if Path(f).is_file()]
+        """按 questions 文件夹的实际内容重建下拉列表，并加载当前选中的题库。"""
+        files = self._scan_question_files()
         self.cfg["files"] = files
         active = self.cfg.get("active_file", "")
         if active not in files:
@@ -731,11 +827,11 @@ class MainWindow(QMainWindow):
         self.cfg["active_file"] = active
         self.file_combo.blockSignals(True)
         self.file_combo.clear()
-        for f in files:
+        for idx, f in enumerate(files):
             self.file_combo.addItem(_short_name(f), f)
             # 显式写入列表项前景/背景色：不依赖平台调色板，避免深色主题下白底白字
-            self.file_combo.setItemData(files.index(f), QColor("#1f2d49"), Qt.ForegroundRole)
-            self.file_combo.setItemData(files.index(f), QColor("#ffffff"), Qt.BackgroundRole)
+            self.file_combo.setItemData(idx, QColor("#1f2d49"), Qt.ForegroundRole)
+            self.file_combo.setItemData(idx, QColor("#ffffff"), Qt.BackgroundRole)
         if active:
             self.file_combo.setCurrentIndex(files.index(active))
         self.file_combo.blockSignals(False)
@@ -750,14 +846,27 @@ class MainWindow(QMainWindow):
         if not path:
             self._questions = []
             self.cfg["active_file"] = ""
-            self.bank_info.setText("尚未导入题目文件。点击“导入题目文件”添加 JSON 题库。")
+            self._active_signature = None
+            self.service.set_questions([])
+            self.bank_info.setText(
+                "questions 文件夹里还没有题目文件。把 JSON 题库放进该文件夹会自动识别，也可以点击“导入题目文件”复制进来。"
+            )
             self._set_exam_running(False, silent=True)
+            return
+        signature = self._file_signature(path)
+        if (
+            signature is not None
+            and signature == self._active_signature
+            and path == self.cfg.get("active_file", "")
+        ):
+            # 当前题库内容未变（例如文件夹里只是新增了别的文件）：保持现状，不打断考试
             return
         try:
             questions = load_questions(path)
         except QuestionFileError as exc:
             self._questions = []
             self.cfg["active_file"] = ""
+            self._active_signature = None
             self.bank_info.setText(f"题目文件无法加载：{_short_name(path)} —— {exc}")
             self._set_exam_running(False, silent=True)
             if save:
@@ -765,57 +874,88 @@ class MainWindow(QMainWindow):
             return
         self._questions = questions
         self.cfg["active_file"] = path
+        self._active_signature = signature
         self.service.set_questions(questions)
         self.bank_info.setText(
             f"已加载 {_short_name(path)}：共 {len(questions)} 题，首题 id = {questions[0]['id']}，末题 id = {questions[-1]['id']}。"
             "下发给客户端的数据已去除 answer 字段。"
         )
-        # 切换题库后结束当前考试，等待老师重新点击“开始考试”
+        # 切换/更新题库后结束当前考试，等待老师重新点击“开始考试”
         if self.service.state.running:
             self._set_exam_running(False, silent=True)
-            self.exam_hint.setText("题目文件已切换，考试已结束。请确认后重新点击“开始考试”。")
+            self.exam_hint.setText("题目文件已切换或更新，考试已结束。请确认后重新点击“开始考试”。")
         if save:
             self._save_cfg()
             self._set_status(f"当前题目文件：{_short_name(path)}（共 {len(questions)} 题）")
 
     def _import_files(self) -> None:
-        paths, _ = QFileDialog.getOpenFileNames(self, "导入题目文件（可多选）", str(questions_dir()) if questions_dir().is_dir() else str(Path.home()), "JSON 题目文件 (*.json);;所有文件 (*.*)")
+        """导入 = 把所选 JSON 文件复制到 questions 文件夹，随后自动识别并出现在下拉列表中。"""
+        start_dir = questions_dir() if questions_dir().is_dir() else Path.home()
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "导入题目文件（可多选，将复制到 questions 文件夹）", str(start_dir),
+            "JSON 题目文件 (*.json);;所有文件 (*.*)",
+        )
         if not paths:
             return
-        added, errors = 0, []
-        files = list(self.cfg.get("files", []))
-        for p in paths:
-            p = str(Path(p).resolve())
+        target_dir = self._questions_dir_path()
+        added: list[str] = []
+        renamed: list[str] = []
+        already: list[str] = []
+        errors: list[str] = []
+        for raw in paths:
+            source = Path(raw).resolve()
             try:
-                questions = load_questions(p)
+                load_questions(source)  # 先校验，非法 JSON 不复制
             except QuestionFileError as exc:
-                errors.append(f"{Path(p).name}：{exc}")
+                errors.append(f"{source.name}：{exc}")
                 continue
-            if p not in files:
-                files.append(p)
-            added += 1
-            if not self.cfg.get("active_file"):
-                self.cfg["active_file"] = p
-        self.cfg["files"] = files
-        self._save_cfg()
-        self._reload_file_choices()
-        if self.file_combo.count():
-            self.file_combo.setCurrentIndex(files.index(self.cfg["active_file"]))
+            try:
+                target_dir = self._questions_dir_path()
+                dst = (target_dir / source.name).resolve()
+                if dst.parent == source.parent:
+                    already.append(source.name)
+                    continue
+                if dst.exists():
+                    if dst.read_bytes() == source.read_bytes():
+                        already.append(source.name)
+                        continue
+                    # 同名但内容不同：不覆盖已有题库，自动改名保存
+                    stem, suffix = source.stem, source.suffix
+                    n = 2
+                    while True:
+                        candidate = target_dir / f"{stem} ({n}){suffix}"
+                        if not candidate.exists():
+                            dst = candidate.resolve()
+                            break
+                        n += 1
+                    renamed.append(f"{source.name} → {dst.name}")
+                shutil.copy2(source, dst)
+                added.append(str(dst))
+            except OSError as exc:
+                errors.append(f"{source.name}：复制失败（{exc}）")
+        had_active = bool(self.cfg.get("active_file")) and bool(self.file_combo.currentData())
+        if added:
+            if not had_active:
+                self.cfg["active_file"] = added[0]
+            self._save_cfg()
+            self._reload_file_choices()
+            if self.file_combo.count():
+                idx = self.file_combo.findData(self.cfg.get("active_file", ""))
+                if idx >= 0:
+                    self.file_combo.setCurrentIndex(idx)
         if errors:
             QMessageBox.warning(self, "部分文件导入失败", "\n".join(errors))
+        parts: list[str] = []
         if added:
-            self._set_status(f"已导入 {added} 个题目文件")
+            parts.append(f"已复制 {len(added)} 个题目文件到 questions 文件夹")
+        if renamed:
+            parts.append("同名文件已自动改名：" + "、".join(renamed))
+        if already:
+            parts.append(f"{len(already)} 个文件已在 questions 文件夹中")
+        if parts:
+            self._set_status("；".join(parts))
         elif not errors:
-            self._set_status("所选文件已在列表中")
-
-    def _questions_dir_path(self) -> Path:
-        """题目文件夹：优先用已存在的 questions/，不存在则创建。"""
-        target = questions_dir()
-        try:
-            target.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            return Path.home()
-        return target
+            self._set_status("没有可导入的题目文件")
 
     def _open_questions_dir(self) -> None:
         """在系统文件管理器中打开题目文件夹，方便直接放入/编辑 JSON 题库。"""
@@ -823,21 +963,45 @@ class MainWindow(QMainWindow):
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(target))):
             QMessageBox.warning(self, "打开失败", f"无法打开题目文件夹：\n{target}\n请手动前往该目录。")
             return
-        count = len(list(target.glob("*.json"))) if target.is_dir() else 0
-        self._set_status(f"已打开题目文件夹：{target}（当前 {count} 个 JSON 文件）")
+        count = len(self._scan_question_files())
+        self._set_status(f"已打开题目文件夹：{target}（当前 {count} 个 JSON 文件，放入即自动识别）")
 
     def _remove_file(self) -> None:
+        """删除当前选中的题目文件（仅限 questions 文件夹内的文件，删除前确认）。"""
         idx = self.file_combo.currentIndex()
         if idx < 0:
             return
         path = self.file_combo.currentData()
-        files = [f for f in self.cfg.get("files", []) if f != path]
-        self.cfg["files"] = files
+        if not path:
+            return
+        target = Path(path)
+        try:
+            in_questions = target.resolve().parent == questions_dir().resolve()
+        except OSError:
+            in_questions = False
+        if not in_questions:
+            self._reload_file_choices()
+            return
+        answer = QMessageBox.question(
+            self,
+            "删除题目文件",
+            f"确定要从 questions 文件夹删除“{_short_name(path)}”吗？\n\n删除后无法恢复。",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        try:
+            target.unlink()
+        except OSError as exc:
+            QMessageBox.warning(self, "删除失败", f"无法删除题目文件：\n{target}\n\n{exc}")
+            return
+        self.cfg["files"] = [f for f in self.cfg.get("files", []) if f != path]
         if self.cfg.get("active_file") == path:
-            self.cfg["active_file"] = files[0] if files else ""
+            self.cfg["active_file"] = ""
         self._save_cfg()
         self._reload_file_choices()
-        self._set_status(f"已从列表移除 {_short_name(path)}（不会删除磁盘文件）")
+        self._set_status(f"已删除题目文件 {_short_name(path)}，下拉列表已自动更新")
 
     # ------------------------------------------------------------------ 考试控制
     def _sync_exam_button(self) -> None:
@@ -911,16 +1075,51 @@ class MainWindow(QMainWindow):
             self.bridge.send_json(target, reply)
 
     # ------------------------------------------------------------------ 表格刷新
-    def refresh_table(self) -> None:
-        sessions = list(self.service.sessions.values())
+    def _visible_sessions(self) -> list[Any]:
+        """客户端列表实际显示的行：同一 IP 只保留最后一次会话。"""
+        merged: dict[str, Any] = {}
+        for s in list(self.service.sessions.values()):
+            merged[s.ip] = s  # 后出现的覆盖先出现的，即保留最后一次
+        return list(merged.values())
+
+    def _session_view(self, s: Any) -> dict[str, Any]:
+        """把会话换算成界面/导出共用的状态文字、进度与分数。"""
         total_q = self.service.state.total
         running = self.service.state.running
+        if s.rejected:
+            status = STATUS_REJECTED
+            progress = "—"
+            score = "—"
+            color = QColor("#b42318")
+        elif s.finished:
+            status = STATUS_TIMEOUT if s.timed_out else STATUS_FINISHED
+            progress = f"{total_q}/{total_q}"
+            score = f"分数：{s.score}"
+            color = QColor("#b45309") if s.timed_out else QColor("#0f7b4f")
+        elif not s.connected:
+            status = STATUS_DISCONNECTED
+            progress = f"{s.current_index}/{total_q}" if s.current_index and total_q else "—"
+            score = "—"
+            color = QColor("#94a3b8")
+        elif not running and s.current_index == 0 and s.answered == 0 and s.started_at is None:
+            status = STATUS_CONNECTED
+            progress = "—"
+            score = "—"
+            color = QColor("#64748b")
+        elif s.started_at is not None or s.current_index > 0:
+            status = STATUS_ANSWERING
+            progress = f"{s.current_index}/{total_q}" if total_q else "—"
+            score = "—"
+            color = QColor("#1d4ed8")
+        else:
+            status = STATUS_WAITING
+            progress = "—"
+            score = "—"
+            color = QColor("#64748b")
+        return {"status": status, "progress": progress, "score": score, "color": color}
 
-        # 同一 IP 重复登录（刷新页面/重连）：合并为一行，显示该 IP 最后一次的状态
-        merged: dict[str, Any] = {}
-        for s in sessions:
-            merged[s.ip] = s  # 后出现的覆盖先出现的，即保留最后一次
-        rows = list(merged.values())
+    def refresh_table(self) -> None:
+        rows = self._visible_sessions()
 
         # 当前测试人：优先显示正在答题的人，其次是最近提交/最近开始的人
         active = [s for s in rows if s.connected and not s.finished and s.started_at is not None]
@@ -936,45 +1135,82 @@ class MainWindow(QMainWindow):
         self._row_ids = [s.client_id for s in rows]
         self.table.setRowCount(len(rows))
         for row, s in enumerate(rows):
-            if s.rejected:
-                status = "次数已用完"
-                progress = "—"
-                score = "—"
-                color = QColor("#b42318")
-            elif s.finished:
-                status = "已超时" if s.timed_out else "已结束"
-                progress = f"{total_q}/{total_q}"
-                score = f"分数：{s.score}"
-                color = QColor("#b45309") if s.timed_out else QColor("#0f7b4f")
-            elif not s.connected:
-                status = "已断开"
-                progress = (f"{s.current_index}/{total_q}" if s.current_index and total_q else "—")
-                score = "—"
-                color = QColor("#94a3b8")
-            elif not running and s.current_index == 0 and s.answered == 0 and s.started_at is None:
-                status = "已连接"
-                progress = "—"
-                score = "—"
-                color = QColor("#64748b")
-            elif s.started_at is not None or s.current_index > 0:
-                status = "答题中"
-                progress = f"{s.current_index}/{total_q}" if total_q else "—"
-                score = "—"
-                color = QColor("#1d4ed8")
-            else:
-                status = "等待开始"
-                progress = "—"
-                score = "—"
-                color = QColor("#64748b")
-
-            values = [s.name or "—", s.ip, progress, status, score]
+            view = self._session_view(s)
+            values = [s.name or "—", s.ip, view["progress"], view["status"], view["score"]]
             for col, text in enumerate(values):
                 item = QTableWidgetItem(text)
                 item.setTextAlignment(Qt.AlignCenter)
                 if col == 0:
                     item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-                item.setForeground(color)
+                item.setForeground(view["color"])
                 self.table.setItem(row, col, item)
+
+    # ------------------------------------------------------------------ 导出成绩
+    def _grade_records(self) -> list[GradeRecord]:
+        """按客户端列表当前显示的行生成成绩记录（同一 IP 只取最后一次会话）。"""
+        state = self.service.state
+        records: list[GradeRecord] = []
+        for seq, s in enumerate(self._visible_sessions(), start=1):
+            view = self._session_view(s)
+            # 只有正常交卷/超时结束的会话才有成绩；次数已用完、答题中、已断开的会话不导出分数
+            graded = view["status"] in (STATUS_FINISHED, STATUS_TIMEOUT)
+            records.append(
+                GradeRecord(
+                    seq=seq,
+                    name=s.name or "",
+                    ip=s.ip,
+                    status=view["status"],
+                    score=s.score if graded else None,
+                    correct=s.correct if graded else None,
+                    total=state.total,
+                    points_per_question=state.points_per_question,
+                    progress=view["progress"],
+                    started_at=s.started_at,
+                    submitted_at=s.submitted_at if graded else None,
+                    elapsed_ms=s.elapsed_ms if graded else None,
+                    client_id=s.client_id,
+                )
+            )
+        return records
+
+    def _export_grades(self) -> None:
+        """把当前一轮成绩导出为 Excel（.xlsx）。无成绩时提示；取消保存不写文件。"""
+        records = self._grade_records()
+        if not records:
+            QMessageBox.information(self, "暂无可导出的成绩", "当前还没有考生记录，开始考试并有人作答后再导出成绩。")
+            return
+        # 已交卷/已结束的排前面，其余按列表顺序，方便老师在表格里直接看成绩
+        records.sort(key=lambda r: (0 if r.status in (STATUS_FINISHED, STATUS_TIMEOUT) else 1, r.seq))
+        records = [replace(rec, seq=i) for i, rec in enumerate(records, start=1)]
+        default_dir = generated_dir()
+        try:
+            default_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            default_dir = Path.home()
+        default_name = FILE_PREFIX + datetime.now().strftime("%Y%m%d_%H%M%S") + FILE_SUFFIX
+        suggested = str(default_dir / default_name)
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出成绩", suggested, "Excel 工作簿 (*.xlsx);;所有文件 (*.*)"
+        )
+        if not path:
+            return
+        title = f"{Path(self.cfg.get('active_file', '')).stem} · 考试成绩表" if self.cfg.get("active_file") else "考试成绩表"
+        try:
+            summary = write_grades_xlsx(path, records, title=title)
+        except Exception as exc:  # noqa: BLE001 - 磁盘已满/无权限/文件被占用等都要提示老师
+            QMessageBox.warning(self, "导出失败", f"写入成绩表失败：\n{exc}")
+            self._set_status(f"导出成绩失败：{exc}")
+            return
+        self._set_status(f"成绩已导出：{summary.path}（{summary.rows} 名考生）")
+        box = QMessageBox(self)
+        box.setWindowTitle("成绩已导出")
+        box.setIcon(QMessageBox.Information)
+        box.setText(f"已导出 Excel 成绩表：\n{summary.path}\n\n共 {summary.rows} 条记录。")
+        open_file = box.addButton("打开成绩表", QMessageBox.ActionRole)
+        box.addButton("确定", QMessageBox.AcceptRole)
+        box.exec()
+        if box.clickedButton() is open_file:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(summary.path)))
 
     # ------------------------------------------------------------------ 生成客户端
     def _generate_client(self) -> None:
@@ -1004,5 +1240,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._timeout_timer.stop()
+        self._dir_refresh_timer.stop()
+        if self._dir_watcher.directories():
+            self._dir_watcher.removePaths(self._dir_watcher.directories())
         self.bridge.stop()
         super().closeEvent(event)

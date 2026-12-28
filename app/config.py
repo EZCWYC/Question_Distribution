@@ -14,9 +14,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "shuffle_questions": False,  # 是否给每位考生打乱出题顺序
     "show_explanation_after_exam": False,  # 考试结束后是否允许考生查看题目解析
     "show_explanation_when_attempts_exhausted": False,  # 次数用完后是否允许查看解析
-    "files": [],               # 已导入的题目文件绝对路径
-    "active_file": "",         # 当前选中的题目文件
-    "initialized": False,      # 是否已完成首次初始化（自动导入示例题目）
+    "files": [],               # 最近一次扫描 questions 文件夹得到的题目文件（运行时自动生成，无需手填）
+    "active_file": "",         # 当前选中的题目文件（仅记住上次选择；文件不存在时自动回退到第一份）
+    "initialized": False,      # 是否已完成首次初始化
 }
 
 

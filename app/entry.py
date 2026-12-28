@@ -33,6 +33,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=None, help="本次启动使用的监听端口（不写入长期配置的默认值时可省略）")
     parser.add_argument("--no-autostart", action="store_true", help="启动时不自动监听，稍后在界面里应用端口")
     parser.add_argument("--smoke-generate", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--smoke-export", default=None, help=argparse.SUPPRESS)
     args, qt_args = parser.parse_known_args(argv if argv is not None else sys.argv[1:])
 
     if args.smoke_generate:
@@ -43,12 +44,31 @@ def main(argv: list[str] | None = None) -> int:
         print(str(target))
         return 0
 
+    if args.smoke_export:
+        # 打包自检：不创建窗口，仅验证 openpyxl 已打进 exe 且能生成并读回成绩表。
+        from .grades import GradeRecord, read_back_rows, write_grades_xlsx
+
+        target = Path(args.smoke_export) / "smoke_grades.xlsx"
+        try:
+            write_grades_xlsx(
+                target,
+                [GradeRecord(seq=1, name="自检", ip="127.0.0.1", status="已结束", score=10, correct=2, total=2,
+                             points_per_question=5, progress="2/2", client_id="smoke")],
+            )
+            rows = read_back_rows(target)
+        except Exception as exc:  # noqa: BLE001 - 自检失败只返回非零退出码
+            print(f"smoke export failed: {exc}", file=sys.stderr)
+            return 1
+        ok = len(rows) == 1 and rows[0][1] == "自检" and rows[0][4] == 10
+        print(str(target) if ok else "smoke export verification failed")
+        return 0 if ok else 1
+
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QFont
     from PySide6.QtWidgets import QApplication
 
     from .config import load_config, save_config
-    from .paths import data_dir, questions_dir
+    from .paths import data_dir
     from .ui import APP_TITLE, MainWindow, apply_light_theme
 
     _ensure_sample_questions()
@@ -59,14 +79,11 @@ def main(argv: list[str] | None = None) -> int:
     apply_light_theme(qt)
     qt.setFont(QFont("Microsoft YaHei UI", 9))
 
-    # 首次启动：确保配置目录存在，并导入随程序提供的示例题库
+    # 首次启动：只标记已初始化并确保配置目录存在。题库不写死进配置——
+    # MainWindow 启动时会自动扫描 questions 文件夹，放在里面的 *.json 都会被识别。
     cfg_path = data_dir() / "config.json"
     cfg = load_config(cfg_path)
     if not cfg.get("initialized"):
-        samples = sorted(questions_dir().glob("*.json")) if questions_dir().is_dir() else []
-        cfg["files"] = [str(p.resolve()) for p in samples]
-        if cfg["files"]:
-            cfg["active_file"] = cfg["files"][0]
         cfg["initialized"] = True
         save_config(cfg_path, cfg)
 
