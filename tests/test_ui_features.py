@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import shutil
 import sys
 import tempfile
 import threading
@@ -329,6 +330,70 @@ class UiFeatureTests(unittest.TestCase):
         win.explain_exhausted_check.setChecked(False)
         self.assertFalse(win.service.state.show_explanation_when_attempts_exhausted)
         self.assertFalse(load_config(self.cfg_path)["show_explanation_when_attempts_exhausted"])
+
+    # ---- 回归：配置已开启解析但本轮尚未点“开始考试”，不能查看解析 ----
+    def test_explanation_not_available_before_exam_started_in_ui(self):
+        errors: list[BaseException] = []
+
+        def worker():
+            try:
+                # 真实 WebSocket 连接：握手立即下发“不可查看解析”，直连服务端请求也被拒绝
+                with connect(f"ws://127.0.0.1:{self.port}", open_timeout=5) as ws:
+                    ws.send(json.dumps(hello_payload()))
+                    hs = self._recv_type(ws, "handshake")
+                    assert hs["show_explanation"] is True, hs
+                    assert hs["explanation_available"] is False, hs
+                    assert hs["running"] is False, hs
+                    ws.send(json.dumps({"type": "get_limits"}))
+                    limits = self._recv_type(ws, "limits")
+                    assert limits["explanation_available"] is False, limits
+                    ws.send(json.dumps({"type": "get_explanation", "answers": []}))
+                    err = self._recv_type(ws, "error")
+                    assert err["message"] == "考试未开始，暂不能查看解析", err
+                    assert "items" not in err, err
+
+                    # 开始本轮（进行中）：仍然不可查看，且入口不会出现
+                    self._run_in_main(lambda: self.win.btn_exam.click())
+                    ws.send(json.dumps({"type": "get_explanation", "answers": []}))
+                    err2 = self._recv_type(ws, "error")
+                    assert "进行中" in err2["message"], err2
+
+                    # 结束本轮：才允许查看解析
+                    self._run_in_main(lambda: self.win.btn_exam.click())
+                    ws.send(json.dumps({"type": "get_explanation", "answers": []}))
+                    exp = self._recv_type(ws, "explanation")
+                    assert exp["total"] > 0, exp
+                    assert all(it["explanation"] for it in exp["items"]), exp
+
+                # 勾选/取消解析开关会立即推送在线客户端
+                with connect(f"ws://127.0.0.1:{self.port}", open_timeout=5) as ws:
+                    ws.send(json.dumps(hello_payload()))
+                    hs = self._recv_type(ws, "handshake")
+                    assert hs["explanation_available"] is True, hs
+                    # 切换/更新题库后回到“未开始”：旧轮次的解析权限立即失效
+                    self._run_in_main(lambda: self.win._apply_active_file(str(QUESTION_FILE), save=False))
+                    assert self._run_in_main(lambda: self.win.service.state.has_started) is True  # 同文件未变化：不打断
+                    alt = Path(self.tmp.name) / "另一份题库.json"
+                    shutil.copyfile(QUESTION_FILE, alt)
+                    self._run_in_main(lambda: self.win._apply_active_file(str(alt), save=False))
+                    assert self._run_in_main(lambda: self.win.service.state.has_started) is False
+                    assert self._run_in_main(lambda: self.win.service.state.running) is False
+                    pushed = self._recv_type(ws, "limits", 6)
+                    assert pushed["explanation_available"] is False, pushed
+                    ws.send(json.dumps({"type": "get_explanation"}))
+                    err = self._recv_type(ws, "error")
+                    assert err["message"] == "考试未开始，暂不能查看解析", err
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        # 在主线程里勾选解析开关（触发配置保存与服务同步）
+        self.win.explain_check.setChecked(True)
+        self.assertTrue(self.win.service.state.show_explanation)
+        self.assertFalse(self.win.service.state.running)
+        self.assertFalse(self.win.service.state.has_started)
+        self._run_worker(worker)
+        if errors:
+            raise errors[0]
 
     def test_explain_exhausted_config_loaded_on_startup(self):
         self.cfg_path.write_text(json.dumps({

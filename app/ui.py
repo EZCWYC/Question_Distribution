@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import shutil
+import time
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -688,16 +689,29 @@ class MainWindow(QMainWindow):
         self.service.set_limits(shuffle_questions=bool(checked))
         self._set_status("已开启打乱出题顺序：下一位开始测试的考生将拿到不同顺序" if checked else "已关闭打乱出题顺序")
 
+    def _push_limits_to_clients(self) -> None:
+        """把最新的解析开关/考试态立即推给所有在线客户端（客户端据此刷新“查看解析”入口）。"""
+        now = time.time()
+        for cid, s in list(self.service.sessions.items()):
+            if not s.connected:
+                continue
+            self.bridge.send_json(cid, self.service._limits_message(s, now))
+
     def _on_explain_toggled(self, checked: bool) -> None:
         self.cfg["show_explanation_after_exam"] = bool(checked)
         self._save_cfg()
         self.service.set_limits(show_explanation=bool(checked))
-        self._set_status("已开启：考试结束后考生可查看题目解析" if checked else "已关闭：考试结束后不提供题目解析")
+        self._push_limits_to_clients()
+        if checked and not self.service.state.has_started:
+            self._set_status("已开启：考试结束后考生可查看题目解析（本轮考试尚未开始，开始前不可查看）")
+        else:
+            self._set_status("已开启：考试结束后考生可查看题目解析" if checked else "已关闭：考试结束后不提供题目解析")
 
     def _on_explain_exhausted_toggled(self, checked: bool) -> None:
         self.cfg["show_explanation_when_attempts_exhausted"] = bool(checked)
         self._save_cfg()
         self.service.set_limits(show_explanation_when_attempts_exhausted=bool(checked))
+        self._push_limits_to_clients()
         self._set_status(
             "已开启：次数用完后考生可查看题目解析" if checked else "已关闭：次数用完后不提供题目解析"
         )
@@ -738,6 +752,8 @@ class MainWindow(QMainWindow):
         if was_running:
             self.bridge.stop()
             self.service.stop_exam()
+            # 重启监听视为重置：回到“本轮未开始”，旧轮次的解析权限一并失效
+            self.service.reset_exam_round()
             self._sync_exam_button()
             self.refresh_table()
         ok, err = self.bridge.start(new_port)
@@ -857,7 +873,10 @@ class MainWindow(QMainWindow):
             self.bank_info.setText(
                 "questions 文件夹里还没有题目文件。把 JSON 题库放进该文件夹会自动识别，也可以点击“导入题目文件”复制进来。"
             )
+            # 没有可用题库：回到“考试未开始”，旧轮次/旧题库的解析权限一并失效
             self._set_exam_running(False, silent=True)
+            self.service.reset_exam_round()
+            self._push_limits_to_clients()
             return
         signature = self._file_signature(path)
         if (
@@ -875,6 +894,11 @@ class MainWindow(QMainWindow):
             self._active_signature = None
             self.bank_info.setText(f"题目文件无法加载：{_short_name(path)} —— {exc}")
             self._set_exam_running(False, silent=True)
+            # 题目文件不可用：清空题目并回到“未开始”，避免用旧题库的解析/状态继续
+            self._questions = []
+            self.service.set_questions([])
+            self.service.reset_exam_round()
+            self._push_limits_to_clients()
             if save:
                 self._save_cfg()
             return
@@ -890,6 +914,10 @@ class MainWindow(QMainWindow):
         if self.service.state.running:
             self._set_exam_running(False, silent=True)
             self.exam_hint.setText("题目文件已切换或更新，考试已结束。请确认后重新点击“开始考试”。")
+        # 题库变了就回到“考试未开始”：即使旧轮次已结束且开启了“考试结束后查看解析”，
+        # 也不能用新题库直接提供“上一轮”的解析，必须老师重新开始并结束本轮。
+        self.service.reset_exam_round()
+        self._push_limits_to_clients()
         if save:
             self._save_cfg()
             self._set_status(f"当前题目文件：{_short_name(path)}（共 {len(questions)} 题）")

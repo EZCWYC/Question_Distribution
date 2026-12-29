@@ -73,6 +73,13 @@ class ExamState:
     points_per_question: int = 1
     running: bool = False
     started_at: float | None = None
+    # 本轮考试是否已经真正开始过（start_exam 置 True，stop_exam 保持）。
+    # 仅当本轮已开始且当前已结束时（show_explanation 开启）才允许考生查看解析：
+    # 服务端刚启动 / 只配置了题库、老师还没点“开始考试”时，running 也是 False，但本轮并未进行过，
+    # 此时不能把“考试未开始”误当成“考试已结束”而开放解析。
+    has_started: bool = False
+    # 冻结的解析顺序：教师结束考试时把各在线客户端的本轮题序固定下来（存在 service 里），
+    # 结束/重启后重连或刷新不会再随机生成一套新顺序去拼凑整份题库的解析。
     name: str = ""
     max_attempts_per_ip: int = 0   # 同一 IP 每轮最多可开始的测试次数，0 表示不限
     max_exam_minutes: int = 0      # 单次考试最长分钟数，0 表示不限
@@ -124,6 +131,8 @@ class ExamService:
         # 老师开始新一轮（start_exam）时清空并删除该文件。
         self._scores_path: Path | None = Path(scores_path) if scores_path is not None else None
         self.ip_last_scores: dict[str, int] = self._load_last_scores()
+        # 教师结束考试时冻结的各 IP 本轮题序（下标列表）；新开一轮或重新加载时清空
+        self._frozen_orders: dict[str, list[int]] = {}
 
     # ---------- 上一轮得分的持久化 ----------
 
@@ -193,12 +202,23 @@ class ExamService:
                 show_explanation_when_attempts_exhausted
             )
 
+    def reset_exam_round(self) -> None:
+        """重置本轮“已开始/已结束”状态（切换题库、重启监听时调用）。
+
+        重置后回到“考试未开始”：即使曾开启“考试结束后查看解析”，旧轮次的解析权限也不再有效，
+        必须等老师重新点击“开始考试”并结束本轮后才开放。
+        """
+        self.state.has_started = False
+        self._frozen_orders.clear()
+
     def start_exam(self, questions: list[dict[str, Any]], points_per_question: int) -> None:
         """开始一场新考试：清空上一轮成绩与进度，状态置为进行中。"""
         self.state.questions = list(questions)
         self.state.points_per_question = max(1, int(points_per_question))
         self.state.running = True
+        self.state.has_started = True
         self.state.started_at = time.time()
+        self._frozen_orders.clear()
         self.ip_attempts.clear()
         self.ip_names.clear()
         self.ip_last_scores.clear()
@@ -222,7 +242,17 @@ class ExamService:
 
     def stop_exam(self) -> list[tuple[str, dict[str, Any]]]:
         """结束考试：停止下发题目，并返回要主动推送给所有已连接客户端的通知。"""
+        was_running = self.state.running
         self.state.running = False
+        if was_running:
+            # 冻结本轮题序：结束后查看解析按考生本轮实际拿到的顺序下发；
+            # 结束后的刷新/重连沿用同一顺序（而不是每次重新随机），但不会带上未作答者的新题序。
+            self._frozen_orders.clear()
+            for s in self.sessions.values():
+                if getattr(s, "tampered", False) or s.rejected or not s.order:
+                    continue
+                if s.attempt_counted and len(s.order) == self.state.total:
+                    self._frozen_orders[s.ip] = list(s.order)
         self._changed()
         now = time.time()
         out: list[tuple[str, dict[str, Any]]] = []
@@ -445,14 +475,26 @@ class ExamService:
             and not s.rejected
         )
 
+    def _exam_has_ended(self) -> bool:
+        """本轮考试是否已经真正进行过并且当前已结束。
+
+        服务端刚启动或尚未点过“开始考试”时 running 同样为 False，但那只是“考试未开始”，
+        不能据此开放解析；只有本轮已开始过、且目前已停止（或从未开始）之后才算结束。
+        """
+        return self.state.has_started and not self.state.running
+
     def _explanation_allowed(self, s: ClientSession) -> bool:
         """统一判定该会话当前是否允许查看解析。"""
-        # 旧开关：考试结束（未进行）后允许
-        if self.state.show_explanation and not self.state.running:
+        # 被篡改并拒绝的会话不提供解析
+        if getattr(s, "tampered", False):
+            return False
+        # 旧开关：本轮考试已经进行且已结束后允许；考试尚未开始时不允许
+        if self.state.show_explanation and self._exam_has_ended():
             return True
-        # 新开关：尝试次数用完后且不在作答中，即使考试仍在进行也允许
+        # 新开关：本轮已开始、尝试次数用完后且不在作答中，即使考试仍在进行也允许
         if (
-            self.state.show_explanation_when_attempts_exhausted
+            self.state.has_started
+            and self.state.show_explanation_when_attempts_exhausted
             and self.remaining_attempts(s.ip) == 0
             and not self._is_answering(s)
         ):
@@ -764,12 +806,18 @@ class ExamService:
     def _explanation(self, s: ClientSession, message: dict[str, Any]) -> dict[str, Any]:
         """考试结束后查看解析：题目、考生答案、正确答案与解析。"""
         if not self._explanation_allowed(s):
+            if getattr(s, "tampered", False):
+                return self._error("当前连接不可查看解析")
             if not self.state.show_explanation and not self.state.show_explanation_when_attempts_exhausted:
                 return self._error("老师未开启解析")
+            if not self.state.has_started:
+                # 关键修复：服务端刚启动 / 题库刚加载 / 本轮尚未点“开始考试”时，
+                # 不能因为 running=False 就当成“考试已结束”而提供解析
+                return self._error("考试未开始，暂不能查看解析")
             if (
                 self.state.show_explanation_when_attempts_exhausted
                 and self.remaining_attempts(s.ip) != 0
-                and not (self.state.show_explanation and not self.state.running)
+                and not (self.state.show_explanation and self._exam_has_ended())
             ):
                 return self._error("测试次数尚未用完，暂不能查看解析")
             if self.state.running:
@@ -790,7 +838,15 @@ class ExamService:
                 answered[qid] = val.strip() if isinstance(val, str) else ""
         if s.finished and s.answers:
             answered.update(s.answers)
-        self._ensure_order(s)
+        frozen = self._frozen_orders.get(s.ip)
+        if frozen is not None and len(frozen) == self.state.total:
+            # 本轮结束前实际拿到的题序：刷新/重连后仍按同一顺序展示解析，不再随机新顺序
+            s.order = list(frozen)
+        else:
+            self._ensure_order(s)
+            if self._exam_has_ended():
+                # 本轮已结束：第一次查看解析时把该 IP 的题序一并冻结，之后刷新/重连保持一致
+                self._frozen_orders[s.ip] = list(s.order)
         items: list[dict[str, Any]] = []
         for pos, qidx in enumerate(s.order, start=1):
             if qidx < 0 or qidx >= len(self.state.questions):

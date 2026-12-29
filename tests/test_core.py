@@ -808,6 +808,174 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(svc.handle("c2", "10.0.0.1", {"type": "get_explanation"})[0][1]["type"], "explanation")
 
 
+class ExplanationBeforeExamTests(unittest.TestCase):
+    """回归：考试尚未开始时不能查看解析（即使已勾选“考试结束后允许查看解析”）。"""
+
+    def _svc_with_explanation(self) -> ExamService:
+        svc = ExamService()
+        svc.set_limits(max_attempts_per_ip=1, show_explanation=True,
+                       show_explanation_when_attempts_exhausted=True)
+        svc.client_connected("c1", "10.0.0.1")
+        return svc
+
+    def test_before_any_exam_start_explanation_is_denied(self):
+        # 模拟真实启动：config 里已开启解析，但本轮尚未点“开始考试”（题库可以已加载）
+        svc = self._svc_with_explanation()
+        svc.set_questions([dict(SAMPLE[0], explanation="解析1")])
+        self.assertFalse(svc.state.running)
+        self.assertFalse(svc.state.has_started)
+        hs = svc.handle("c1", "10.0.0.1", {"type": "hello"})[0][1]
+        self.assertEqual(hs["type"], "handshake")
+        self.assertTrue(hs["show_explanation"])
+        # 握手、get_limits、result 里的解析入口都必须是不可用
+        self.assertFalse(hs["explanation_available"])
+        self.assertFalse(svc.handle("c1", "10.0.0.1", {"type": "get_limits"})[0][1]["explanation_available"])
+        res = svc.handle("c1", "10.0.0.1", {"type": "get_explanation", "answers": []})[0][1]
+        self.assertEqual(res["type"], "error")
+        self.assertEqual(res["message"], "考试未开始，暂不能查看解析")
+        # 也不能通过直接猜题号等方式拿到题目（未开始 nothing to explain）
+        self.assertNotIn("items", res)
+
+    def test_before_exam_start_without_questions_or_after_hello_still_denied(self):
+        svc = self._svc_with_explanation()
+        res = svc.handle("c1", "10.0.0.1", {"type": "get_explanation"})[0][1]
+        self.assertEqual(res["type"], "error")
+        self.assertEqual(res["message"], "考试未开始，暂不能查看解析")
+
+    def test_before_exam_start_only_exhausted_switch_enabled_still_denied(self):
+        svc = ExamService()
+        svc.set_limits(max_attempts_per_ip=1, show_explanation=False,
+                       show_explanation_when_attempts_exhausted=True)
+        svc.client_connected("c1", "10.0.0.1")
+        self.assertFalse(svc.handle("c1", "10.0.0.1", {"type": "get_limits"})[0][1]["explanation_available"])
+        res = svc.handle("c1", "10.0.0.1", {"type": "get_explanation"})[0][1]
+        self.assertEqual(res["type"], "error")
+        self.assertEqual(res["message"], "考试未开始，暂不能查看解析")
+
+    def test_after_start_while_running_denied_then_after_stop_allowed(self):
+        qs = [dict(SAMPLE[0], explanation="解析1"), dict(SAMPLE[1], explanation="解析2")]
+        svc = ExamService()
+        svc.set_limits(max_attempts_per_ip=1, show_explanation=True)
+        svc.client_connected("c1", "10.0.0.1")
+        svc.start_exam(qs, 5)
+        # 进行中：不允许
+        self.assertFalse(svc.handle("c1", "10.0.0.1", {"type": "get_limits"})[0][1]["explanation_available"])
+        res = svc.handle("c1", "10.0.0.1", {"type": "get_explanation"})[0][1]
+        self.assertEqual(res["type"], "error")
+        self.assertIn("进行中", res["message"])
+        # 老师结束本轮后才允许，且包含完整解析
+        svc.stop_exam()
+        limits = svc.handle("c1", "10.0.0.1", {"type": "get_limits"})[0][1]
+        self.assertTrue(limits["explanation_available"])
+        res = svc.handle("c1", "10.0.0.1", {"type": "get_explanation", "answers": []})[0][1]
+        self.assertEqual(res["type"], "explanation")
+        self.assertEqual(res["total"], 2)
+        self.assertTrue(all(it["explanation"] for it in res["items"]))
+
+    def test_reset_exam_round_closes_explanation_until_next_start_and_stop(self):
+        qs = [dict(SAMPLE[0], explanation="解析1")]
+        svc = self._svc_with_explanation()
+        svc.start_exam(qs, 5)
+        svc.handle("c1", "10.0.0.1", {"type": "set_name", "name": "张三"})
+        svc.stop_exam()
+        self.assertTrue(svc.handle("c1", "10.0.0.1", {"type": "get_limits"})[0][1]["explanation_available"])
+        # 切换题库/重启监听/重置本轮：回到“考试未开始”，解析立即不可用
+        svc.reset_exam_round()
+        self.assertFalse(svc.handle("c1", "10.0.0.1", {"type": "get_limits"})[0][1]["explanation_available"])
+        res = svc.handle("c1", "10.0.0.1", {"type": "get_explanation"})[0][1]
+        self.assertEqual(res["type"], "error")
+        self.assertEqual(res["message"], "考试未开始，暂不能查看解析")
+        # 新一轮开始：进行中不允许；结束本轮后才重新允许
+        svc.set_questions(qs)
+        svc.start_exam(qs, 5)
+        self.assertFalse(svc.handle("c1", "10.0.0.1", {"type": "get_limits"})[0][1]["explanation_available"])
+        svc.stop_exam()
+        self.assertTrue(svc.handle("c1", "10.0.0.1", {"type": "get_limits"})[0][1]["explanation_available"])
+
+    def test_new_exam_round_clears_previous_round_explanation(self):
+        qs = [dict(SAMPLE[0], explanation="解析1")]
+        svc = ExamService()
+        svc.set_limits(max_attempts_per_ip=1, show_explanation=True)
+        svc.client_connected("c1", "10.0.0.1")
+        svc.start_exam(qs, 5)
+        svc.handle("c1", "10.0.0.1", {"type": "set_name", "name": "张三"})
+        svc.handle("c1", "10.0.0.1", {"type": "submit", "answers": [{"id": 1, "answer": "Microsoft.UI.Xaml"}]})
+        # 已交卷但本轮仍在进行：旧开关不允许查看
+        self.assertFalse(svc.handle("c1", "10.0.0.1", {"type": "get_limits"})[0][1]["explanation_available"])
+        # 老师结束本轮后才允许
+        svc.stop_exam()
+        self.assertTrue(svc.handle("c1", "10.0.0.1", {"type": "get_limits"})[0][1]["explanation_available"])
+        # 老师开始下一轮：新一轮进行中，旧解析不能再查看
+        svc.start_exam(qs, 5)
+        self.assertFalse(svc.handle("c1", "10.0.0.1", {"type": "get_limits"})[0][1]["explanation_available"])
+        res = svc.handle("c1", "10.0.0.1", {"type": "get_explanation"})[0][1]
+        self.assertEqual(res["type"], "error")
+        self.assertIn("进行中", res["message"])
+        # 只开旧开关、不开次数耗尽开关时，开始新一轮但未交卷也不能看
+        svc2 = ExamService()
+        svc2.set_limits(max_attempts_per_ip=0, show_explanation=True)
+        svc2.client_connected("a", "10.0.0.2")
+        svc2.start_exam(qs, 5)
+        svc2.stop_exam()
+        self.assertEqual(svc2.handle("a", "10.0.0.2", {"type": "get_explanation"})[0][1]["type"], "explanation")
+        svc2.start_exam(qs, 5)
+        self.assertEqual(svc2.handle("a", "10.0.0.2", {"type": "get_explanation"})[0][1]["type"], "error")
+
+    def test_frozen_order_after_stop_does_not_reroll_for_reconnect_or_newcomer(self):
+        import random as _random
+        from unittest import mock
+        qs = [dict(SAMPLE[i % len(SAMPLE)], id=i + 1, explanation=f"解析{i}") for i in range(8)]
+        original_order = [3, 1, 7, 0, 5, 2, 6, 4]
+        other_order = [6, 0, 4, 2, 7, 5, 1, 3]
+        svc = ExamService()
+        svc.set_limits(shuffle_questions=True, show_explanation=True)
+        svc.client_connected("c1", "10.0.0.1")
+        with mock.patch.object(_random, "sample", return_value=list(original_order)) as sample:
+            svc.start_exam(qs, 5)
+            svc.handle("c1", "10.0.0.1", {"type": "set_name", "name": "张三"})
+            svc.handle("c1", "10.0.0.1", {"type": "get_question", "index": 1})
+            order = list(svc.sessions["c1"].order)
+            self.assertEqual(order, original_order)
+            svc.stop_exam()
+            # 结束后的解析按本轮实际顺序下发
+            res = svc.handle("c1", "10.0.0.1", {"type": "get_explanation"})[0][1]
+            self.assertEqual(res["type"], "explanation")
+            self.assertEqual([it["id"] for it in res["items"]], [qs[i]["id"] for i in order])
+            # 同一 IP 结束考试后重连/刷新：即便随机源不同，仍是同一份本轮题序的解析
+            svc.client_connected("c2", "10.0.0.1")
+            sample.side_effect = lambda pop, k: list(other_order)
+            res2 = svc.handle("c2", "10.0.0.1", {"type": "get_explanation", "answers": []})[0][1]
+            self.assertEqual(res2["type"], "explanation")
+            self.assertEqual([it["id"] for it in res2["items"]], [qs[i]["id"] for i in order])
+            # 未参与本轮的新 IP：不会带上一轮任何人的题序
+            svc.client_connected("c3", "10.0.0.99")
+            res3 = svc.handle("c3", "10.0.0.99", {"type": "get_explanation"})[0][1]
+            self.assertEqual(svc.sessions["c3"].order, other_order)
+            self.assertNotEqual(svc.sessions["c3"].order, order)
+            self.assertEqual(res3["type"], "explanation")
+            # 新一轮开始后冻结顺序清空，重新生成
+            svc.start_exam(qs, 5)
+            self.assertEqual(svc._frozen_orders, {})
+            svc.stop_exam()
+            # 新一轮里没有开始作答的 IP 不会沿用上一轮冻结的题序
+            self.assertEqual(svc._frozen_orders, {})
+
+    def test_before_exam_start_tampered_session_still_rejected(self):
+        # 篡改校验与解析权限互不影响：被拒的会话在考试未开始/已结束后都不能拿到解析
+        from app.client_builder import client_expected_hash
+        qs = [dict(SAMPLE[0], explanation="解析1")]
+        svc = ExamService(expected_client_hash=client_expected_hash())
+        svc.set_limits(show_explanation=True)
+        svc.client_connected("evil", "10.0.0.1")
+        bad = svc.handle("evil", "10.0.0.1", {"type": "hello", "client_hash": "0" * 64})[0][1]
+        self.assertEqual(bad["code"], "client_tampered")
+        svc.start_exam(qs, 5)
+        svc.stop_exam()
+        res = svc.handle("evil", "10.0.0.1", {"type": "get_explanation"})[0][1]
+        self.assertEqual(res["code"], "client_tampered")
+        self.assertNotIn("items", res)
+
+
 class ClientBuilderTests(unittest.TestCase):
     def test_generate_injects_ip_port_and_has_no_external_refs(self):
         with tempfile.TemporaryDirectory() as d:

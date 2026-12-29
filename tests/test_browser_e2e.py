@@ -391,6 +391,30 @@ class BrowserE2ETests(unittest.TestCase):
         self.assertTrue(s.finished)
         self.assertEqual(s.score, EXPECTED_SCORE)
 
+    def test_real_browser_explanation_before_exam_start(self):
+        """回归：已开启“考试结束后查看解析”，但老师尚未点“开始考试”——客户端不显示入口、直连服务端也拒绝。
+
+        开始本轮并交卷（进行中仍拒绝）→ 老师停止本轮后才出现入口并可查看；
+        刷新重连后入口仍在，且打乱模式下解析题序与本轮一致。
+        """
+        from app.client_builder import client_expected_hash
+
+        events, urls = self._run_callback_server({"/start": "start", "/stop": "stop"})
+        self.win.explain_check.setChecked(True)
+        self.win.shuffle_check.setChecked(True)
+        cdp_port = self._launch_edge()
+        self._run_node_script(
+            "browser_explanation_before_exam_e2e.js",
+            [
+                str(cdp_port), self.html_path.as_uri(), "张三", "5",
+                f"ws://127.0.0.1:{self.port}", client_expected_hash(), urls["start"], urls["stop"],
+            ],
+            events,
+            {"start": lambda: self.win.btn_exam.click(), "stop": lambda: self.win.btn_exam.click()},
+        )
+        self.assertTrue(self.win.service.state.has_started)
+        self.assertFalse(self.win.service.state.running)
+
     def test_real_browser_explanation_when_attempts_exhausted(self):
         """次数用完且最后作答已提交：教师未停考也能在结果页/欢迎页/刷新后查看解析，作答中隐藏。"""
         events, urls = self._run_callback_server({"/start": "start"})
