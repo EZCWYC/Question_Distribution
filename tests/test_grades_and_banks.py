@@ -70,14 +70,14 @@ class GradesXlsxTests(unittest.TestCase):
         return [
             GradeRecord(seq=1, name="张三", ip="10.0.0.5", status=STATUS_FINISHED, score=15, correct=3, total=5,
                         points_per_question=5, progress="5/5", started_at=1766925600.0, submitted_at=1766925665.0,
-                        elapsed_ms=65000, client_id="c1"),
+                        elapsed_ms=65000, integrity="校验通过"),
             GradeRecord(seq=2, name="李四", ip="10.0.0.6", status=STATUS_TIMEOUT, score=0, correct=0, total=5,
                         points_per_question=5, progress="5/5", started_at=1766925600.0, submitted_at=1766925720.0,
-                        elapsed_ms=120000, client_id="c2"),
+                        elapsed_ms=120000, integrity="未校验"),
             GradeRecord(seq=3, name="王五", ip="10.0.0.7", status=STATUS_ANSWERING, total=5,
-                        points_per_question=5, progress="2/5", started_at=1766925610.0, client_id="c3"),
+                        points_per_question=5, progress="2/5", started_at=1766925610.0, integrity="校验通过"),
             GradeRecord(seq=4, name="赵六", ip="10.0.0.8", status=STATUS_REJECTED, total=5,
-                        points_per_question=5, progress="—", client_id="c4"),
+                        points_per_question=5, progress="—", integrity="检测到篡改"),
         ]
 
     def test_write_and_read_back_full_table(self):
@@ -98,7 +98,7 @@ class GradesXlsxTests(unittest.TestCase):
             self.assertNotIn("测试进度", headers)
             self.assertNotIn("进度", headers)
             self.assertEqual(len(headers), 11)
-            self.assertEqual(headers, ["序号", "姓名", "客户端 IP", "分数", "答对题数", "总题数", "每题分数", "开始时间", "提交/结束时间", "用时", "客户端会话 ID"])
+            self.assertEqual(headers, ["序号", "姓名", "客户端 IP", "分数", "答对题数", "总题数", "每题分数", "开始时间", "提交/结束时间", "用时", "客户端完整性校验"])
             self.assertEqual(ws["A1"].value, "信息技术基础(样例题目) · 考试成绩表")
             self.assertIn("2026-12-28 20:50:00", ws["A2"].value)
             self.assertIn("考生人数：4", ws["A2"].value)
@@ -120,7 +120,9 @@ class GradesXlsxTests(unittest.TestCase):
             self.assertEqual(first["总题数"], 5)
             self.assertEqual(first["每题分数"], 5)
             self.assertEqual(first["用时"], "01:05")
-            self.assertEqual(first["客户端会话 ID"], "c1")
+            self.assertEqual(first["客户端完整性校验"], "校验通过")
+            self.assertNotIn("客户端会话 ID", headers)
+            self.assertEqual([dict(zip(headers, r))["客户端完整性校验"] for r in rows], ["校验通过", "未校验", "校验通过", "检测到篡改"])
             self.assertEqual(first["开始时间"], datetime.fromtimestamp(1766925600.0))
             self.assertEqual(first["提交/结束时间"], datetime.fromtimestamp(1766925665.0))
             # 分数/答对题数列是数值而不是文本，便于 Excel 求和/排序（移除状态/进度列后：分数在 D、答对在 E）
@@ -138,7 +140,7 @@ class GradesXlsxTests(unittest.TestCase):
                 self.assertEqual(row["用时"], "—")
             # 整个工作簿任何单元格都不应包含状态/进度文本
             all_text = "\n".join(str(v) for r in ws.iter_rows(values_only=True) for v in r if v is not None)
-            for forbidden in ("已结束", "已超时", "答题中", "次数已用完", "已断开", "测试进度", "状态"):
+            for forbidden in ("已结束", "已超时", "答题中", "次数已用完", "已断开", "测试进度", "状态", "已拒绝（篡改）", "客户端会话 ID"):
                 self.assertNotIn(forbidden, all_text, forbidden)
             # 表头样式：深蓝底、白色粗体
             self.assertTrue(ws["A3"].font.bold)
@@ -174,7 +176,7 @@ class GradesXlsxTests(unittest.TestCase):
         tricky = ['=HYPERLINK("http://evil")', "+1+1", "-2+3", "@SUM(A1:A2)", "张三<script>"]
         recs = [
             GradeRecord(seq=i + 1, name=name, ip=f"10.0.0.{i + 1}", status=STATUS_FINISHED, score=5, correct=1,
-                        total=1, points_per_question=5, progress="1/1", client_id=f"c{i}")
+                        total=1, points_per_question=5, progress="1/1", integrity="校验通过")
             for i, name in enumerate(tricky)
         ]
         out = self.dir / "特殊姓名.xlsx"
@@ -366,7 +368,7 @@ class GradeExportUiTests(_QtCase):
         rows = [dict(zip([n for _, n, _ in COLUMNS], r)) for r in read_back_rows(out)]
         # 导出的表格里不包含状态/进度列；未交卷者没有分数（内部记录仍保留状态/进度用于界面与排序）
         self.assertEqual([(r["姓名"], r["分数"]) for r in rows], [("张三", "—"), ("赵六", "—")])
-        self.assertEqual(set(rows[0]), {"序号", "姓名", "客户端 IP", "分数", "答对题数", "总题数", "每题分数", "开始时间", "提交/结束时间", "用时", "客户端会话 ID"})
+        self.assertEqual(set(rows[0]), {"序号", "姓名", "客户端 IP", "分数", "答对题数", "总题数", "每题分数", "开始时间", "提交/结束时间", "用时", "客户端完整性校验"})
 
     def test_export_failure_shows_warning_not_crash(self):
         self._submit(self.win.service, "c1", "10.0.0.5", "张三", 3)

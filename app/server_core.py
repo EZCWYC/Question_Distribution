@@ -20,6 +20,10 @@ NOT_STARTED = "考试未开始"
 TIME_UP = "考试时间已到"
 EXAM_STOPPED = "考试已停止"
 CLIENT_TAMPERED = "检测到客户端篡改，拒绝连接"
+CLIENT_TAMPERED_CODE = "client_tampered"
+IP_TAMPER_BANNED = "此ip因篡改客户端被封禁"
+IP_TAMPER_BANNED_DETAIL = "请联系老师"
+IP_TAMPER_BANNED_CODE = "ip_tamper_banned"
 
 
 @dataclass
@@ -86,6 +90,8 @@ class ExamState:
     shuffle_questions: bool = False  # 是否给每位考生打乱出题顺序
     show_explanation: bool = False   # 考试结束后是否允许考生查看解析
     show_explanation_when_attempts_exhausted: bool = False  # 次数用完后是否允许查看解析
+    verify_integrity: bool = True   # 是否开启客户端完整性校验（校验 hello 中的客户端哈希）
+    block_tampered_reconnect: bool = True  # 检测到篡改后本轮考试禁止该 IP 再次连接
 
     @property
     def total(self) -> int:
@@ -124,6 +130,8 @@ class ExamService:
         self._on_sessions_changed = on_sessions_changed
         # 本轮考试各 IP 已开始的测试次数；start_exam() 开启新一轮时清空
         self.ip_attempts: dict[str, int] = {}
+        # 本轮考试被判定篡改的 IP：开启“检测到篡改单轮考试禁止再次连接”时，本轮内一律拒绝
+        self.ip_tamper_blocked: set[str] = set()
         # 本轮考试各 IP 最后一次填写的姓名：同一场考试不再重复输入姓名
         self.ip_names: dict[str, str] = {}
         # 本轮考试各 IP 最近一次已完成的测试得分（交卷或超时结算时记录，重开客户端后回显“上一轮得分”）
@@ -187,6 +195,8 @@ class ExamService:
         shuffle_questions: bool | None = None,
         show_explanation: bool | None = None,
         show_explanation_when_attempts_exhausted: bool | None = None,
+        verify_integrity: bool | None = None,
+        block_tampered_reconnect: bool | None = None,
     ) -> None:
         """更新限制配置；0 表示不限。"""
         if max_attempts_per_ip is not None:
@@ -201,6 +211,14 @@ class ExamService:
             self.state.show_explanation_when_attempts_exhausted = bool(
                 show_explanation_when_attempts_exhausted
             )
+        if verify_integrity is not None:
+            self.state.verify_integrity = bool(verify_integrity)
+        if block_tampered_reconnect is not None:
+            self.state.block_tampered_reconnect = bool(block_tampered_reconnect)
+
+    def verify_active(self) -> bool:
+        """当前是否真正执行完整性校验：设置开启且服务端持有期望哈希。"""
+        return bool(self.state.verify_integrity and self.expected_client_hash is not None)
 
     def reset_exam_round(self) -> None:
         """重置本轮“已开始/已结束”状态（切换题库、重启监听时调用）。
@@ -210,6 +228,7 @@ class ExamService:
         """
         self.state.has_started = False
         self._frozen_orders.clear()
+        self.ip_tamper_blocked.clear()
 
     def start_exam(self, questions: list[dict[str, Any]], points_per_question: int) -> None:
         """开始一场新考试：清空上一轮成绩与进度，状态置为进行中。"""
@@ -220,6 +239,7 @@ class ExamService:
         self.state.started_at = time.time()
         self._frozen_orders.clear()
         self.ip_attempts.clear()
+        self.ip_tamper_blocked.clear()
         self.ip_names.clear()
         self.ip_last_scores.clear()
         self._save_last_scores()
@@ -381,12 +401,18 @@ class ExamService:
         s.order = []
         s.answers = {}
 
+    def _reject_tampered(self, s: ClientSession) -> dict[str, Any]:
+        """判定篡改：清空会话状态并返回拒绝错误；开启“禁止再次连接”时把该 IP 记入本轮封锁名单。"""
+        self._mark_tampered(s)
+        if self.verify_active() and self.state.block_tampered_reconnect:
+            self.ip_tamper_blocked.add(s.ip)
+        return self._tampered_error()
+
     def _count_attempt(self, s: ClientSession, now: float) -> dict[str, Any] | None:
         """客户端开始考试：检查 IP 重测次数并记录开始时刻。返回错误载荷或 None。"""
         # 防御：启用校验时，未通过 hello 哈希校验（或已被判篡改）的会话绝不能计次/开始计时
-        if self.expected_client_hash is not None and (s.tampered or not s.verified):
-            self._mark_tampered(s)
-            return self._tampered_error()
+        if self.verify_active() and (s.tampered or not s.verified):
+            return self._reject_tampered(s)
         if s.attempt_counted:
             return None
         limit = self.state.max_attempts_per_ip
@@ -530,29 +556,56 @@ class ExamService:
             return [(client_id, self._error("消息缺少 type 字段"))]
 
         # 客户端完整性校验：启用后，任何未通过 hello 哈希校验的会话都不能继续（含跳过 hello 直接发请求）
-        if self.expected_client_hash is not None and mtype != "hello":
+        verify = self.verify_active()
+        if verify and mtype != "hello":
             if s.tampered:
-                return [(client_id, self._tampered_error())]
+                return [(client_id, self._reject_tampered(s))]
             if not s.verified:
-                self._mark_tampered(s)
+                # 新连接来自本轮被封禁的 IP（且不是已被判定篡改的那条会话）：返回封禁提示
+                was_blocked = bool(self.state.block_tampered_reconnect and s.ip in self.ip_tamper_blocked)
+                self._reject_tampered(s)
                 self._changed()
-                return [(client_id, self._tampered_error())]
+                return [(client_id, self._tamper_banned_error() if was_blocked else self._tampered_error())]
 
         if mtype == "hello":
-            if self.expected_client_hash is not None:
+            # 姓名先于哈希校验保存：客户端先让考生输入姓名，再上报姓名与哈希；
+            # 即使随后校验失败（检测到篡改），该姓名也已记录并可在客户端列表/导出成绩中看到。
+            raw_name = message.get("name")
+            if isinstance(raw_name, str):
+                entered = raw_name.strip()[:60]
+                if entered:
+                    s.name = entered
+                    self.ip_names[s.ip] = entered
+            if verify:
                 if s.tampered:
                     # 已被判定篡改并拒绝的会话：即使补发正确哈希也不恢复
-                    return [(client_id, self._tampered_error())]
+                    return [(client_id, self._reject_tampered(s))]
+                if self.state.block_tampered_reconnect and s.ip in self.ip_tamper_blocked:
+                    # 本轮已被判定篡改的 IP 重新连接：即使换回原版客户端、带正确哈希也不放行；
+                    # 返回封禁提示（姓名已在上面保存，标记该会话便于后端显示）
+                    self._reject_tampered(s)
+                    self._changed()
+                    return [(client_id, self._tamper_banned_error())]
                 supplied = message.get("client_hash")
                 supplied = supplied.strip().lower() if isinstance(supplied, str) else ""
                 # hmac.compare_digest：常量时间比较，避免计时侧信道
                 if not supplied or not hmac.compare_digest(supplied, self.expected_client_hash):
                     # 哈希不对：标记为篡改并拒绝；调用方（MainWindow）收到 code=client_tampered 后断开连接
-                    self._mark_tampered(s)
+                    err = self._reject_tampered(s)
                     self._changed()
-                    return [(client_id, self._tampered_error())]
+                    return [(client_id, err)]
                 s.verified = True
                 s.tampered = False
+            else:
+                # 校验关闭：放行任何客户端；若哈希恰好正确仍记下已校验，
+                # 以便老师之后重新开启校验时已连接的原版客户端不被误判。
+                supplied = message.get("client_hash")
+                supplied = supplied.strip().lower() if isinstance(supplied, str) else ""
+                if supplied and hmac.compare_digest(supplied, self.expected_client_hash):
+                    if not s.tampered:
+                        s.verified = True
+            # 姓名随 hello 保存后立即通知后端刷新列表：考生输入完姓名（无需点击“开始答题”）就能看到
+            self._changed()
             payload: dict[str, Any] = {
                 "type": "handshake",
                 "message": "握手成功",
@@ -614,7 +667,16 @@ class ExamService:
         return payload
 
     def _tampered_error(self) -> dict[str, Any]:
-        return self._error(CLIENT_TAMPERED, "client_tampered")
+        return self._error(CLIENT_TAMPERED, CLIENT_TAMPERED_CODE)
+
+    def _tamper_banned_error(self) -> dict[str, Any]:
+        """本轮已被封禁的 IP 再次连接时的错误：客户端显示“此ip因篡改客户端被封禁 / 请联系老师”。"""
+        return {
+            "type": "error",
+            "message": IP_TAMPER_BANNED,
+            "detail": IP_TAMPER_BANNED_DETAIL,
+            "code": IP_TAMPER_BANNED_CODE,
+        }
 
     def _retest_limit_error(self) -> dict[str, Any]:
         limit = self.state.max_attempts_per_ip

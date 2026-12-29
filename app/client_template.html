@@ -330,7 +330,7 @@
       <section class="welcome" id="welcome">
         <span class="badge">READY</span>
         <h2>欢迎参加本次信息技术测试</h2>
-        <p>点击“开始答题”后，系统会询问你的姓名并下发第一道题目。</p>
+        <p>打开页面后请先输入姓名，系统会先校验客户端完整性再连接服务端；点击“开始答题”下发第一道题目。</p>
         <div class="attempts hide" id="attemptsText">本轮剩余可测试次数：不限</div>
         <div class="last-score hide" id="lastScoreText">上一轮得分：<b id="lastScoreNum">0</b> 分</div>
         <button class="explain-btn hide" id="welcomeExplainBtn" type="button">查看解析</button>
@@ -582,7 +582,6 @@
     ws: null,
     connected: false,
     handshaken: false,
-    everHandshaken: false,
     name: "",
     deadlineAt: null,     // 剩余时间到期的本地时间戳；null 表示不限
     serverName: "",       // 服务端已知的姓名（同一 IP 同一场考试内免重复输入）
@@ -615,7 +614,8 @@
     fetchingQuestion: false,
     clientHash: "",          // 启动时对自身 HTML 求得的 SHA-256（已去掉服务器地址字段），随 hello 上报
     connecting: false,       // 正在计算自身哈希/建立连接
-    integrityRejected: false // 服务端判定客户端被篡改并断开：停止重连并显示提示
+    integrityRejected: false, // 服务端判定客户端被篡改或该 IP 被封禁并断开：停止重连并显示提示
+    integrityBanned: false    // 重新连接时该 IP 因篡改被封禁：显示“此ip因篡改客户端被封禁 / 请联系老师”
   };
 
   // ---------- 小工具 ----------
@@ -815,9 +815,20 @@
     if (state.integrityRejected) return; // 已被判定篡改：不再重连
     if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) return;
     if (state.connecting) return;
+    // 先等考生输入完姓名，才计算并上报姓名与客户端哈希（不连接不发送任何数据）
+    if (!state.name && !state.serverName) {
+      var entered = askName();
+      if (entered === null) {
+        setConn("offline", "未输入姓名，尚未连接");
+        showNotice(els.welcomeNotice, "尚未输入姓名，未连接服务端。点击“开始答题”或“查看解析”等操作后会再次询问姓名。", "");
+        return;
+      }
+      state.name = entered;
+      els.nameText.textContent = entered;
+    }
     state.connecting = true;
     setConn("", "正在校验客户端…");
-    // 每次（重新）连接前都重新计算自身哈希并随 hello 上报，由服务端校验
+    // 输入姓名后：每次（重新）连接前都重新计算自身哈希，并连同姓名一起随 hello 上报，由服务端校验
     computeClientHash().then(function (hash) {
       state.connecting = false;
       if (state.integrityRejected) return;
@@ -845,7 +856,8 @@
       if (state.ws !== ws) return;
       state.connected = true;
       setConn("", "已连接，等待握手…");
-      ws.send(JSON.stringify({ type: "hello", client_hash: hash }));
+      // 姓名与哈希一起上报：服务端先保存姓名，再校验哈希，校验失败时也会保存该姓名
+      ws.send(JSON.stringify({ type: "hello", name: state.name || state.serverName, client_hash: hash }));
     };
     ws.onmessage = function (ev) {
       if (state.ws !== ws) return;
@@ -859,9 +871,14 @@
       state.handshaken = false;
       setWaiting(false);
       if (state.integrityRejected) {
-        // 服务端已判定“检测到客户端篡改，拒绝连接”并断开：不再重连
-        setConn("offline", TAMPER_MESSAGE);
-        showTamperOverlay();
+        // 服务端已判定篡改/封禁并断开：不再重连，按原因显示对应提示
+        if (state.integrityBanned) {
+          setConn("offline", BANNED_MESSAGE);
+          showBanOverlay();
+        } else {
+          setConn("offline", TAMPER_MESSAGE);
+          showTamperOverlay();
+        }
         return;
       }
       setConn("offline", "连接已断开");
@@ -874,6 +891,8 @@
   }
 
   var TAMPER_MESSAGE = "检测到客户端篡改，拒绝连接";
+  var BANNED_MESSAGE = "此ip因篡改客户端被封禁";
+  var BANNED_DETAIL = "请联系老师";
 
   // 服务端判定客户端被篡改：显示不可关闭的提示层，禁用所有作答入口，不再重连
   function showTamperOverlay() {
@@ -886,6 +905,23 @@
     els.examRetestBtn.disabled = true;
     els.examTitle.textContent = TAMPER_MESSAGE;
     els.examDetail.textContent = "客户端文件与服务端校验的原始内容不一致，无法参加考试。请重新向老师获取原始的客户端 HTML 文件，不要修改其中的任何内容。";
+    els.examRetestBtn.classList.add("hide");
+    els.examExplainBtn.classList.add("hide");
+    els.examExplainHint.textContent = "";
+    els.examOverlay.classList.add("show");
+  }
+
+  // 本轮已被封禁的 IP 重新连接：显示封禁提示（标题“此ip因篡改客户端被封禁”，副标题“请联系老师”）
+  function showBanOverlay() {
+    stopTimer();
+    state.waiting = false;
+    state.retesting = false;
+    els.startBtn.disabled = true;
+    els.nextBtn.disabled = true;
+    els.retestBtn.disabled = true;
+    els.examRetestBtn.disabled = true;
+    els.examTitle.textContent = BANNED_MESSAGE;
+    els.examDetail.textContent = BANNED_DETAIL;
     els.examRetestBtn.classList.add("hide");
     els.examExplainBtn.classList.add("hide");
     els.examExplainHint.textContent = "";
@@ -935,8 +971,7 @@
         state.clientIp = msg.client_ip || "";
         setConn("online", "已连接服务端");
         setWaiting(false);
-        // 同一 IP 本场考试已填过姓名：直接沿用，不再重复询问
-        var serverKnowsName = !!msg.name;
+        // 服务端已保存的姓名（本场考试同一 IP 之前填过的）：同步显示，之后不再重复询问
         if (msg.name) {
           state.serverName = msg.name;
           state.name = msg.name;
@@ -945,19 +980,8 @@
         applyLimits(msg);
         // 次数用完时“开始答题”保持置灰（applyLimits 会处理）
         els.startBtn.disabled = state.started || (state.remainingAttempts != null && state.remainingAttempts <= 0);
-        // 首次连接且服务端没有该 IP 的姓名记录：立刻弹框询问姓名（不再弹“成功连接”提示）。
-        // 这里只记住姓名、不回发 set_name：服务端收到带 new_attempt 的 set_name 才会开始计数计时，
-        // 真正开始测试要等考生点击“开始答题”。
-        if (!state.everHandshaken) {
-          state.everHandshaken = true;
-          if (!serverKnowsName && !state.name) {
-            var initialName = askName();
-            if (initialName !== null) {
-              state.name = initialName;
-              els.nameText.textContent = initialName;
-            }
-          }
-        }
+        // 姓名已在连接前询问并随 hello 上报；握手成功后不再弹姓名输入框。
+        // 这里只显示姓名、不回发 set_name：服务端收到带 new_attempt 的 set_name 才开始计数计时。
         // 若重连前已开始答题，刷新姓名
         if (state.started && state.name) {
           send({ type: "set_name", name: state.name });
@@ -1072,6 +1096,15 @@
           state.integrityRejected = true;
           state.examEnded = false;
           showTamperOverlay();
+          return;
+        }
+        if (msg.code === "ip_tamper_banned") {
+          // 本轮已被封禁的 IP 重新连接：显示“此ip因篡改客户端被封禁 / 请联系老师”，停止重连
+          state.integrityRejected = true;
+          state.integrityBanned = true;
+          state.examEnded = false;
+          setConn("offline", BANNED_MESSAGE);
+          showBanOverlay();
           return;
         }
         handleError(msg.message || "请求失败", msg.code || "");
@@ -1245,7 +1278,9 @@
 
   function beginExam() {
     if (!state.connected) {
-      showNotice(els.welcomeNotice, "尚未连接到服务端，请稍候重试。", "err");
+      // 尚未连接（例如启动时取消了姓名输入）：重新触发连接流程（需要时先询问姓名）
+      showNotice(els.welcomeNotice, "尚未连接到服务端，正在尝试连接…", "");
+      connect();
       return;
     }
     // 本轮次数已用完（且上一次确实被服务端拒绝过）：不再发起请求，避免服务端替空会话计时

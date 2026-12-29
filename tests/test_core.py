@@ -105,14 +105,28 @@ class ConfigTests(unittest.TestCase):
     def test_exam_limit_keys(self):
         # 默认不限
         self.assertEqual((DEFAULT_CONFIG["max_attempts_per_ip"], DEFAULT_CONFIG["max_exam_minutes"]), (0, 0))
+        # 客户端完整性校验与篡改后禁连：默认都开启
+        self.assertIs(DEFAULT_CONFIG["client_integrity_check"], True)
+        self.assertIs(DEFAULT_CONFIG["block_tampered_reconnect"], True)
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "config.json"
             self.assertEqual(load_config(p)["max_attempts_per_ip"], 0)
             self.assertEqual(load_config(p)["max_exam_minutes"], 0)
+            fresh = load_config(p)
+            self.assertIs(fresh["client_integrity_check"], True)
+            self.assertIs(fresh["block_tampered_reconnect"], True)
             # 旧配置缺少新键：默认不限
             p.write_text(json.dumps({"port": 9000, "points_per_question": 2}), encoding="utf-8")
             old = load_config(p)
             self.assertEqual((old["max_attempts_per_ip"], old["max_exam_minutes"]), (0, 0))
+            # 旧配置缺少新键：完整性校验与禁连回退为开启
+            self.assertIs(old["client_integrity_check"], True)
+            self.assertIs(old["block_tampered_reconnect"], True)
+            # 显式关闭后保存并读回 False
+            save_config(p, dict(DEFAULT_CONFIG, client_integrity_check=False, block_tampered_reconnect=False))
+            off = load_config(p)
+            self.assertIs(off["client_integrity_check"], False)
+            self.assertIs(off["block_tampered_reconnect"], False)
             # 合法值保存并读出
             cfg = dict(DEFAULT_CONFIG, max_attempts_per_ip=3, max_exam_minutes=45)
             save_config(p, cfg)

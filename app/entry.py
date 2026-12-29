@@ -53,14 +53,14 @@ def main(argv: list[str] | None = None) -> int:
             write_grades_xlsx(
                 target,
                 [GradeRecord(seq=1, name="自检", ip="127.0.0.1", status="已结束", score=10, correct=2, total=2,
-                             points_per_question=5, progress="2/2", client_id="smoke")],
+                             points_per_question=5, progress="2/2", integrity="校验通过")],
             )
             rows = read_back_rows(target)
         except Exception as exc:  # noqa: BLE001 - 自检失败只返回非零退出码
             print(f"smoke export failed: {exc}", file=sys.stderr)
             return 1
         # 列顺序：序号、姓名、客户端 IP、分数、…（成绩表不再导出状态/进度列，分数在第 4 列）
-        ok = len(rows) == 1 and rows[0][1] == "自检" and rows[0][3] == 10
+        ok = len(rows) == 1 and rows[0][1] == "自检" and rows[0][3] == 10 and rows[0][10] == "校验通过"
         print(str(target) if ok else "smoke export verification failed")
         return 0 if ok else 1
 

@@ -107,29 +107,30 @@ async function answerAll(cdp, total) {
   await sleep(300);
 
   await waitFor(cdp, "document.readyState === 'complete' && !!document.getElementById('startBtn')", 15000, "页面加载");
-  await waitFor(cdp, "document.getElementById('connStatus').classList.contains('online')", 15000, "连接服务端");
+  // 姓名输入框在连接之前弹出；输入完姓名后才上报姓名+哈希并连接
   const deadline1 = Date.now() + 5000;
   while (!dialogs.some((d) => d.type === "prompt" && d.message === "你的名字是？")) {
-    if (Date.now() > deadline1) throw new Error("握手后没有立刻弹出姓名输入框");
+    if (Date.now() > deadline1) throw new Error("打开页面没有立刻弹出姓名输入框");
     await sleep(80);
   }
+  await waitFor(cdp, "document.getElementById('connStatus').classList.contains('online')", 15000, "连接服务端");
   if (dialogs.some((d) => d.type === "alert")) throw new Error("不应再弹出连接成功提示");
-  log("握手后姓名输入框 ok");
+  log("连接前姓名输入框 ok");
 
   // 通知 Python 在服务端点击“开始考试”
   const startedRes = await fetch(startCallback, { method: "POST" });
   if (!startedRes.ok) throw new Error("通知服务端开始考试失败: " + startedRes.status);
 
-  // 第一次开始：应询问姓名
+  // 第一次开始：姓名已在连接前询问，这里不再询问
   const welcomeAttempts = await cdp.eval("document.getElementById('attemptsText').textContent");
   if (!welcomeAttempts.includes("剩余可测试次数：2")) throw new Error("欢迎页剩余次数异常: " + welcomeAttempts);
   log("欢迎页剩余次数：" + welcomeAttempts.trim() + "  ok");
   await cdp.eval("document.getElementById('startBtn').click()");
   await waitFor(cdp, "document.getElementById('quiz').classList.contains('show')", 15000, "第一题显示");
   if (dialogs.filter((d) => d.type === "prompt" && d.message === "你的名字是？").length !== 1) {
-    throw new Error("第一次开始应询问一次姓名: " + JSON.stringify(dialogs));
+    throw new Error("打开页面应只询问一次姓名（开始答题不再重复询问）: " + JSON.stringify(dialogs));
   }
-  log("第一次开始：询问姓名 1 次  ok");
+  log("第一次开始：未再次询问姓名（打开页面已询问 1 次）  ok");
 
   // 剩余次数提示：答题中显示“本次为第 1 次测试（本轮共 2 次）”
   await waitFor(cdp, "!document.getElementById('attemptsText').hidden", 5000, "剩余次数提示显示");

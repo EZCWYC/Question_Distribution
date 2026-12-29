@@ -91,32 +91,40 @@ async function waitFor(cdp, expr, timeoutMs, label) {
 
   await cdp.send("Page.enable");
   await cdp.send("Runtime.enable");
+  // 记录页面发出的所有 WebSocket 消息，便于失败诊断（在页面脚本运行前注入：姓名输入后就立即上报 hello）
+  await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+    source: "(() => { const o = WebSocket.prototype.send; window.__sent = []; WebSocket.prototype.send = function (d) { try { window.__sent.push(String(d)); } catch (e) {} return o.apply(this, arguments); }; })()",
+  });
   await cdp.send("Page.navigate", { url: targetUrl });
   await sleep(300);
-  // 记录页面发出的所有 WebSocket 消息，便于失败诊断
-  await cdp.eval("(() => { const o = WebSocket.prototype.send; window.__sent = []; WebSocket.prototype.send = function (d) { try { window.__sent.push(String(d)); } catch (e) {} return o.apply(this, arguments); }; })()");
 
-  // 1) 自动连接 + 握手后立刻弹出姓名输入框（不再弹“成功连接”提示）
+  // 1) 打开页面先弹出姓名输入框（输入姓名之前不连接、不上报哈希）；输入后才连接并握手（不再弹“成功连接”提示）
   await waitFor(cdp, "document.readyState === 'complete' && !!document.getElementById('startBtn')", 15000, "页面加载");
-  await waitFor(cdp, "document.getElementById('connStatus').classList.contains('online')", 15000, "连接服务端");
   const deadline1 = Date.now() + 5000;
   while (!dialogs.some((d) => d.type === "prompt" && d.message === "你的名字是？")) {
-    if (Date.now() > deadline1) throw new Error("握手后没有立刻弹出姓名输入框: " + JSON.stringify(dialogs));
+    if (Date.now() > deadline1) throw new Error("打开页面后没有立刻弹出姓名输入框: " + JSON.stringify(dialogs));
     await sleep(80);
   }
+  log("打开页面立即弹出姓名输入框  ok");
+  await waitFor(cdp, "document.getElementById('connStatus').classList.contains('online')", 15000, "输入姓名后连接服务端");
   if (dialogs.some((d) => d.type === "alert")) {
     throw new Error("不应再弹出连接成功提示: " + JSON.stringify(dialogs));
   }
-  log("握手后立即弹出姓名输入框，无连接成功提示  ok");
+  log("输入姓名后连接并握手，无连接成功提示  ok");
   await sleep(200);
 
   // 2) 点击开始答题 -> 未开始时显示“考试未开始”
   await cdp.eval("document.getElementById('startBtn').click()");
   await waitFor(cdp, "document.getElementById('welcomeNotice').textContent.includes('考试未开始')", 5000, "考试未开始提示");
   if (dialogs.filter((d) => d.type === "prompt" && d.message === "你的名字是？").length !== 1) {
-    throw new Error("姓名输入框应只在握手后询问一次: " + JSON.stringify(dialogs));
+    throw new Error("姓名输入框应只在连接前询问一次: " + JSON.stringify(dialogs));
   }
-  log("握手姓名输入框 ok");
+  const helloMsg = await cdp.eval("(window.__sent || []).filter((s) => s.includes('\"hello\"'))[0] || ''");
+  if (!helloMsg.includes('"name":"' + studentName + '"') || !/"client_hash":"[0-9a-f]{64}"/.test(helloMsg)) {
+    throw new Error("hello 应同时携带姓名与客户端哈希: " + helloMsg);
+  }
+  log("hello 同时上报姓名与客户端哈希  ok");
+  log("连接前姓名输入框 ok");
   log("未开始考试时提示：考试未开始  ok");
 
   // 3) 通知编排进程（Python）在服务端点击“开始考试”，然后再次点击“开始答题”

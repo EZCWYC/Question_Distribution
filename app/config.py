@@ -14,6 +14,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "shuffle_questions": False,  # 是否给每位考生打乱出题顺序
     "show_explanation_after_exam": False,  # 考试结束后是否允许考生查看题目解析
     "show_explanation_when_attempts_exhausted": False,  # 次数用完后是否允许查看解析
+    "client_integrity_check": True,   # 是否开启客户端完整性校验（连接时校验客户端哈希）
+    "block_tampered_reconnect": True,  # 检测到篡改后本轮考试禁止该 IP 再次连接
     "files": [],               # 最近一次扫描 questions 文件夹得到的题目文件（运行时自动生成，无需手填）
     "active_file": "",         # 当前选中的题目文件（仅记住上次选择；文件不存在时自动回退到第一份）
     "initialized": False,      # 是否已完成首次初始化
@@ -67,6 +69,8 @@ def load_config(path: str | Path) -> dict[str, Any]:
     cfg["show_explanation_when_attempts_exhausted"] = bool(
         raw.get("show_explanation_when_attempts_exhausted", False)
     )
+    cfg["client_integrity_check"] = bool(raw.get("client_integrity_check", True))
+    cfg["block_tampered_reconnect"] = bool(raw.get("block_tampered_reconnect", True))
     if isinstance(raw.get("files"), list):
         cfg["files"] = [str(x) for x in raw["files"] if isinstance(x, str) and x.strip()]
     if isinstance(raw.get("active_file"), str):

@@ -627,7 +627,7 @@ class ThemeAndFontTests(unittest.TestCase):
         self.assertLessEqual(weights, {"700"})  # 只使用常规 400 与标准粗体 700，不出现 600/800 等非标准字重
         win = self._new_window()
         groups = {g.title(): g for g in win.findChildren(QGroupBox)}
-        for title in ("出题顺序", "题目解析", "考试限制", "题库管理"):
+        for title in ("出题顺序", "题目解析", "考试限制", "题库管理", "客户端完整性校验"):
             self.assertIn(title, groups)
             font = groups[title].font()
             # 控件实际请求标准 Bold(700)：在装有雅黑等字体的机器上可精确匹配到粗体字形。
@@ -635,6 +635,69 @@ class ThemeAndFontTests(unittest.TestCase):
             self.assertEqual(font.weight(), QFont.Weight.Bold, title)
             self.assertTrue(font.bold(), title)
             self.assertGreaterEqual(font.weight(), 700, title)
+
+    # ---- 客户端完整性校验设置项 ----
+    def test_integrity_settings_exist_and_sync(self):
+        win = self._new_window()
+        # 两个新复选框位于设置页，默认勾选（保持原校验行为并开启篡改后禁连）
+        for w in (win.integrity_check, win.block_tampered_check, win.integrity_hint, win.block_tampered_hint):
+            self.assertTrue(win.page_settings.isAncestorOf(w), w)
+        self.assertEqual(win.integrity_check.text(), "是否开启客户端完整性校验")
+        self.assertEqual(win.block_tampered_check.text(), "检测到篡改单轮考试禁止再次连接")
+        self.assertTrue(win.integrity_check.isChecked())
+        self.assertTrue(win.block_tampered_check.isChecked())
+        self.assertTrue(win.service.state.verify_integrity)
+        self.assertTrue(win.service.state.block_tampered_reconnect)
+        # 取消勾选：立即保存到配置并同步到服务
+        win.integrity_check.setChecked(False)
+        self.assertIs(load_config(self.cfg_path)["client_integrity_check"], False)
+        self.assertFalse(win.service.state.verify_integrity)
+        win.block_tampered_check.setChecked(False)
+        self.assertIs(load_config(self.cfg_path)["block_tampered_reconnect"], False)
+        self.assertFalse(win.service.state.block_tampered_reconnect)
+        # 重新勾选
+        win.integrity_check.setChecked(True)
+        self.assertIs(load_config(self.cfg_path)["client_integrity_check"], True)
+        self.assertTrue(win.service.state.verify_integrity)
+        # 其它设置变化不影响这两个开关
+        win.shuffle_check.setChecked(True)
+        self.assertTrue(win.service.state.verify_integrity)
+        self.assertFalse(win.service.state.block_tampered_reconnect)
+
+    def test_integrity_settings_persist_across_restart(self):
+        from tests.test_qt_e2e import free_port
+        port = free_port()
+        self.cfg_path.write_text(json.dumps({
+            "lan_ip": "127.0.0.1", "port": port, "points_per_question": 5,
+            "files": [str(QUESTION_FILE.resolve())], "active_file": str(QUESTION_FILE.resolve()),
+            "initialized": True, "client_integrity_check": False, "block_tampered_reconnect": False,
+        }, ensure_ascii=False), encoding="utf-8")
+        win2 = MainWindow(config_path=self.cfg_path, auto_start=False)
+        try:
+            self.assertFalse(win2.integrity_check.isChecked())
+            self.assertFalse(win2.block_tampered_check.isChecked())
+            self.assertFalse(win2.service.state.verify_integrity)
+            self.assertFalse(win2.service.state.block_tampered_reconnect)
+        finally:
+            win2.bridge.stop()
+            win2.close()
+            win2.deleteLater()
+        # 旧配置没有这两个键：默认开启
+        self.cfg_path.write_text(json.dumps({
+            "lan_ip": "127.0.0.1", "port": port, "points_per_question": 5,
+            "files": [str(QUESTION_FILE.resolve())], "active_file": str(QUESTION_FILE.resolve()),
+            "initialized": True,
+        }, ensure_ascii=False), encoding="utf-8")
+        win3 = MainWindow(config_path=self.cfg_path, auto_start=False)
+        try:
+            self.assertTrue(win3.integrity_check.isChecked())
+            self.assertTrue(win3.block_tampered_check.isChecked())
+            self.assertTrue(win3.service.state.verify_integrity)
+            self.assertTrue(win3.service.state.block_tampered_reconnect)
+        finally:
+            win3.bridge.stop()
+            win3.close()
+            win3.deleteLater()
 
 
 if __name__ == "__main__":

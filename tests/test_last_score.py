@@ -190,6 +190,7 @@ class LastScoreTests(unittest.TestCase):
 
     def test_tampered_or_rejected_client_does_not_change_last_score(self):
         svc = ExamService(expected_client_hash=client_expected_hash())
+        svc.set_limits(block_tampered_reconnect=False)  # 单独验证“篡改不覆盖 last_score”，允许同 IP 原版重连
         svc.start_exam(SAMPLE, 5)
         cid, ip = "good", "10.0.0.5"
         svc.client_connected(cid, ip)
@@ -356,13 +357,25 @@ class ClientListKeepsLastResultTests(unittest.TestCase):
     def test_tampered_reconnect_does_not_erase_finished_row(self):
         from app.server_core import ExamService  # noqa: F401
         self._finish_first_attempt()
-        expected = self._row()
-        # 同 IP 一个篡改客户端连入：被拒，但客户端列表仍保留原版上一轮成绩
+        # 同 IP 一个篡改客户端（已输入姓名）连入：校验失败但姓名已保存，列表显示该会话的姓名与“检测到篡改”
+        self.svc.client_connected("evil", self.ip)
+        bad = self.svc.handle("evil", self.ip, {"type": "hello", "name": "篡改者", "client_hash": "0" * 64})[0][1]
+        self.assertEqual(bad["code"], "client_tampered")
+        self.win.refresh_table()
+        row = self._row()
+        self.assertEqual((row[0], row[1], row[3], row[4]), ("篡改者", self.ip, "检测到篡改", "—"))
+
+    def test_tampered_reconnect_without_name_shows_tampered_not_old_score(self):
+        """篡改连接未带姓名：覆盖显示为“检测到篡改”，不应再显示旧成绩（完整记录另有篡改测试覆盖）。"""
+        self._finish_first_attempt()
         self.svc.client_connected("evil", self.ip)
         bad = self.svc.handle("evil", self.ip, {"type": "hello", "client_hash": "0" * 64})[0][1]
         self.assertEqual(bad["code"], "client_tampered")
         self.win.refresh_table()
-        self.assertEqual(self._row(), expected)
+        row = self._row()
+        self.assertEqual((row[3], row[4]), ("检测到篡改", "—"))
+        # last_score 本身不被篡改覆盖
+        self.assertEqual(self.svc.ip_last_scores[self.ip], self.full)
 
 
 if __name__ == "__main__":

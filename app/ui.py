@@ -53,7 +53,14 @@ from .grades import (
 from .netinfo import scan_lan_ips
 from .paths import data_dir, generated_dir, questions_dir
 from .questions import QuestionFileError, load_questions
-from .server_core import ExamService, EXAM_STOPPED
+from .server_core import (
+    CLIENT_TAMPERED,
+    CLIENT_TAMPERED_CODE,
+    EXAM_STOPPED,
+    IP_TAMPER_BANNED,
+    IP_TAMPER_BANNED_CODE,
+    ExamService,
+)
 from .ws_server import WebSocketBridge
 
 APP_TITLE = "信息技术测试 · 题目分发服务端"
@@ -581,6 +588,33 @@ class MainWindow(QMainWindow):
         self.explain_exhausted_hint.setWordWrap(True)
         ex.addWidget(self.explain_exhausted_hint)
         layout.addWidget(explain_box)
+
+        # 客户端完整性校验
+        integrity_box = QGroupBox("客户端完整性校验")
+        itg = QVBoxLayout(integrity_box)
+        itg.setSpacing(10)
+        self.integrity_check = QCheckBox("是否开启客户端完整性校验")
+        self.integrity_check.setToolTip("开启后，客户端输入姓名后上报姓名与自身哈希，由服务端校验客户端是否被篡改")
+        self.integrity_check.toggled.connect(self._on_integrity_toggled)
+        itg.addWidget(self.integrity_check)
+        self.block_tampered_check = QCheckBox("检测到篡改单轮考试禁止再次连接")
+        self.block_tampered_check.setToolTip("开启后，某台电脑在本轮被检测到篡改，本轮考试内该 IP 再次连接一律拒绝")
+        self.block_tampered_check.toggled.connect(self._on_block_tampered_toggled)
+        itg.addWidget(self.block_tampered_check)
+        self.integrity_hint = QLabel(
+            "开启后，考生打开客户端先输入姓名，再上报姓名与客户端哈希由服务端校验："
+            "哈希一致显示“校验通过”并正常开考；不一致显示“检测到篡改”并在客户端提示、由服务端断开连接。"
+            "关闭后不校验客户端哈希，任何客户端均可握手作答。"
+        )
+        self.integrity_hint.setWordWrap(True)
+        itg.addWidget(self.integrity_hint)
+        self.block_tampered_hint = QLabel(
+            "开启后，检测到篡改的客户端所在 IP 在本轮考试内禁止再次连接（即使换回原始客户端也会被拒绝），"
+            "直到老师重新点击“开始考试”开启新一轮才解除。关闭后仅拒绝被篡改的那条连接，同 IP 仍可重连。"
+        )
+        self.block_tampered_hint.setWordWrap(True)
+        itg.addWidget(self.block_tampered_hint)
+        layout.addWidget(integrity_box)
         layout.addStretch(1)
         return scroll
 
@@ -656,6 +690,12 @@ class MainWindow(QMainWindow):
             bool(self.cfg.get("show_explanation_when_attempts_exhausted", False))
         )
         self.explain_exhausted_check.blockSignals(False)
+        self.integrity_check.blockSignals(True)
+        self.integrity_check.setChecked(bool(self.cfg.get("client_integrity_check", True)))
+        self.integrity_check.blockSignals(False)
+        self.block_tampered_check.blockSignals(True)
+        self.block_tampered_check.setChecked(bool(self.cfg.get("block_tampered_reconnect", True)))
+        self.block_tampered_check.blockSignals(False)
         self.service.set_points(self.points_spin.value())
         self.service.set_limits(
             self.max_attempts_spin.value(),
@@ -663,6 +703,8 @@ class MainWindow(QMainWindow):
             self.shuffle_check.isChecked(),
             self.explain_check.isChecked(),
             self.explain_exhausted_check.isChecked(),
+            self.integrity_check.isChecked(),
+            self.block_tampered_check.isChecked(),
         )
         self._update_limits_hint()
 
@@ -714,6 +756,26 @@ class MainWindow(QMainWindow):
         self._push_limits_to_clients()
         self._set_status(
             "已开启：次数用完后考生可查看题目解析" if checked else "已关闭：次数用完后不提供题目解析"
+        )
+
+    def _on_integrity_toggled(self, checked: bool) -> None:
+        self.cfg["client_integrity_check"] = bool(checked)
+        self._save_cfg()
+        self.service.set_limits(verify_integrity=bool(checked))
+        self._set_status(
+            "已开启客户端完整性校验：客户端输入姓名后上报哈希校验，不一致将提示篡改并断开"
+            if checked
+            else "已关闭客户端完整性校验：不校验客户端哈希，任何客户端均可连接"
+        )
+
+    def _on_block_tampered_toggled(self, checked: bool) -> None:
+        self.cfg["block_tampered_reconnect"] = bool(checked)
+        self._save_cfg()
+        self.service.set_limits(block_tampered_reconnect=bool(checked))
+        self._set_status(
+            "已开启：检测到篡改的 IP 在本轮考试内禁止再次连接（重新开始考试后解除）"
+            if checked
+            else "已关闭：检测到篡改仅断开当前连接，同 IP 仍可重新连接"
         )
 
     def _check_timeouts(self) -> None:
@@ -1107,13 +1169,23 @@ class MainWindow(QMainWindow):
     def _on_message(self, cid: str, ip: str, payload: Any) -> None:
         for target, reply in self.service.handle(cid, ip, payload):
             self.bridge.send_json(target, reply)
-            if isinstance(reply, dict) and reply.get("type") == "error" and reply.get("code") == "client_tampered":
-                # 客户端哈希校验不通过：已回复“检测到客户端篡改，拒绝连接”，随即断开该连接
-                self._reject_tampered_client(cid, ip)
+            if isinstance(reply, dict) and reply.get("type") == "error":
+                code = reply.get("code")
+                if code == CLIENT_TAMPERED_CODE:
+                    # 客户端哈希校验不通过：已回复“检测到客户端篡改，拒绝连接”，随即断开该连接
+                    self._reject_tampered_client(cid, ip)
+                elif code == IP_TAMPER_BANNED_CODE:
+                    # 本轮被封禁的 IP 重新连接：已回复“此ip因篡改客户端被封禁 / 请联系老师”，随即断开
+                    self._reject_banned_client(cid, ip)
 
     def _reject_tampered_client(self, cid: str, ip: str) -> None:
-        self.bridge.close_client(cid, 1008, "client_tampered")
-        self._set_status(f"已拒绝客户端 {ip}：检测到客户端篡改，拒绝连接（已断开）")
+        self.bridge.close_client(cid, 1008, CLIENT_TAMPERED_CODE)
+        self._set_status(f"已拒绝客户端 {ip}：{CLIENT_TAMPERED}（已断开）")
+        self.refresh_table()
+
+    def _reject_banned_client(self, cid: str, ip: str) -> None:
+        self.bridge.close_client(cid, 1008, IP_TAMPER_BANNED_CODE)
+        self._set_status(f"已拒绝客户端 {ip}：{IP_TAMPER_BANNED}（已断开）")
         self.refresh_table()
 
     # ------------------------------------------------------------------ 表格刷新
@@ -1142,9 +1214,11 @@ class MainWindow(QMainWindow):
                 prev is not None
                 and getattr(prev, "finished", False)
                 and not getattr(prev, "tampered", False)
+                and not getattr(s, "tampered", False)
                 and not self._session_has_attempt_progress(s)
             ):
-                # 新的空会话（刚连上/被拒绝/被篡改断开/尚未开始）不覆盖已完成的成绩行
+                # 新的空会话（刚连上/被拒绝/尚未开始）不覆盖已完成的成绩行；
+                # 但被判定为篡改的新会话必须显示出来（带姓名与“检测到篡改”），便于老师看到是谁被拒
                 continue
             merged[s.ip] = s
         return list(merged.values())
@@ -1154,7 +1228,7 @@ class MainWindow(QMainWindow):
         total_q = self.service.state.total
         running = self.service.state.running
         if getattr(s, "tampered", False):
-            status = "已拒绝（篡改）"
+            status = "检测到篡改"
             progress = "—"
             score = "—"
             color = QColor("#b42318")
@@ -1244,10 +1318,18 @@ class MainWindow(QMainWindow):
                     started_at=s.started_at,
                     submitted_at=s.submitted_at if graded else None,
                     elapsed_ms=s.elapsed_ms if graded else None,
-                    client_id=s.client_id,
+                    integrity=self._integrity_text(s),
                 )
             )
         return records
+
+    def _integrity_text(self, s: Any) -> str:
+        """成绩表“客户端完整性校验”列：检测到篡改 / 校验通过 / 未校验。"""
+        if getattr(s, "tampered", False):
+            return "检测到篡改"
+        if getattr(s, "verified", False):
+            return "校验通过"
+        return "未校验"
 
     def _export_grades(self) -> None:
         """把当前一轮成绩导出为 Excel（.xlsx）。无成绩时提示；取消保存不写文件。"""

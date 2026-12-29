@@ -534,6 +534,144 @@ class BrowserE2ETests(unittest.TestCase):
         # 服务端表格合并为一行，显示最后状态
         self.assertEqual(self.win.table.rowCount(), 1)
 
+    def test_real_browser_integrity_tamper_then_disable(self):
+        """真实浏览器：先输入姓名 → 再上报姓名+哈希；篡改页面被拒、提示并断开、不重连；
+        本轮被封禁的 IP 再次打开页面时显示“此ip因篡改客户端被封禁 / 请联系老师”；关闭校验并开始新一轮后放行。"""
+        from app.client_builder import build_client_html, client_template_path, client_expected_hash, canonical_client_html
+
+        # 生成一份被篡改的客户端（改了可见文案 → 哈希与服务端期望不一致；地址字段仍正常）
+        html = build_client_html(client_template_path().read_text(encoding="utf-8"), f"ws://127.0.0.1:{self.port}")
+        tampered = html.replace("考试未开始", "考试开始（已被修改）", 1)
+        self.assertNotEqual(canonical_client_html(tampered), canonical_client_html(html))
+        self.assertNotEqual(canonical_client_html(tampered), client_expected_hash())
+        tampered_dir = Path(self.tmp.name) / "tampered"
+        tampered_dir.mkdir()
+        tampered_path = tampered_dir / "client_tampered.html"
+        tampered_path.write_text(tampered, encoding="utf-8")
+
+        events: dict = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802
+                if self.path == "/disable":
+                    events["disable_requested"] = True
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *args):
+                pass
+
+        self.httpd = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        callback_url = f"http://127.0.0.1:{self.httpd.server_port}/disable"
+
+        # 默认配置：完整性校验开启 + 检测到篡改单轮考试禁止再次连接
+        self.assertTrue(self.win.integrity_check.isChecked())
+        self.assertTrue(self.win.block_tampered_check.isChecked())
+        self.assertTrue(self.win.service.verify_active())
+
+        cdp_port = free_port()
+        self.edge = subprocess.Popen(
+            [
+                str(EDGE), "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+                "--disable-features=msEdgeFirstRunExperience", f"--user-data-dir={self.edge_profile}",
+                f"--remote-debugging-port={cdp_port}", "--remote-allow-origins=*", "--window-size=1280,860",
+                "about:blank",
+            ],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+        outcome: dict = {}
+        STUDENT = "篡改同学"
+
+        def run_node():
+            try:
+                proc = subprocess.run(
+                    [NODE, str(ROOT / "tests" / "browser_integrity_e2e.js"), str(cdp_port),
+                     tampered_path.as_uri(), STUDENT, callback_url, client_expected_hash()],
+                    capture_output=True, timeout=120, encoding="utf-8", errors="replace",
+                )
+                outcome["stdout"] = proc.stdout
+                outcome["stderr"] = proc.stderr
+                outcome["code"] = proc.returncode
+            except BaseException as exc:  # noqa: BLE001
+                outcome["error"] = exc
+            finally:
+                outcome["done"] = True
+
+        t = threading.Thread(target=run_node, daemon=True)
+        t.start()
+        deadline = time.time() + 130
+        while not outcome.get("done") and time.time() < deadline:
+            if events.get("disable_requested") and not events.get("disable_clicked"):
+                events["disable_clicked"] = True
+                # 阶段 1 结束时的服务端状态：篡改者姓名已保存、该 IP 已记入本轮封锁名单
+                svc = self.win.service
+                events["blocked_before_disable"] = set(svc.ip_tamper_blocked)
+                first = list(svc.sessions.values())[0]
+                events["first_snapshot"] = (first.name, first.tampered, first.connected, first.verified, first.attempt_counted)
+                events["sessions_before_disable"] = [
+                    (x.name, x.tampered, x.connected, x.attempt_counted) for x in svc.sessions.values()
+                ]
+                events["integrity_before_disable"] = self.win._grade_records()[0].integrity
+                self.win.refresh_table()
+                events["table_before_disable"] = [self.win.table.item(0, c).text() for c in range(5)]
+                # 老师关闭“是否开启客户端完整性校验”并开始新一轮考试
+                self.win.integrity_check.setChecked(False)
+                self.win.btn_exam.click()
+            self.qt.processEvents()
+            time.sleep(0.01)
+        t.join(1)
+        if "error" in outcome:
+            raise outcome["error"]
+        self.assertTrue(outcome.get("done"), "浏览器完整性 E2E 超时")
+        print(outcome.get("stdout", "").strip())
+        if outcome.get("code") != 0:
+            print(outcome.get("stderr", "").strip())
+        self.assertEqual(outcome.get("code"), 0, "浏览器完整性 E2E 失败")
+        self.assertIn("ALL_INTEGRITY_BROWSER_CHECKS_PASSED", outcome.get("stdout", ""))
+
+        end = time.time() + 0.5
+        while time.time() < end:
+            self.qt.processEvents()
+            time.sleep(0.01)
+
+        # 阶段 1：篡改连接被拒断开；姓名在哈希校验失败前已保存；该 IP 本轮被封锁；列表/导出显示姓名与“检测到篡改”
+        self.assertIn("127.0.0.1", events["blocked_before_disable"])
+        self.assertEqual(events["first_snapshot"], (STUDENT, True, False, False, False))
+        # 阶段 1b 的封禁重连会话也：姓名已保存、被标记篡改、已断开、没有计次
+        self.assertEqual(
+            events["sessions_before_disable"],
+            [(STUDENT, True, False, False), (STUDENT, True, False, False)],
+        )
+        self.assertEqual(events["integrity_before_disable"], "检测到篡改")
+        self.assertEqual(events["table_before_disable"][0], STUDENT)
+        self.assertEqual(events["table_before_disable"][3], "检测到篡改")
+        self.assertEqual(events["table_before_disable"][4], "—")
+        # 本轮没有消耗任何测试次数
+        self.assertEqual(self.win.service.ip_attempts.get("127.0.0.1", 0), 1)  # 仅阶段 2 关闭校验后开始的那一次
+
+        # 阶段 2：关闭校验并开始新一轮后，同一篡改页面正常握手、拿到第 1 题；导出“客户端完整性校验”为“未校验”
+        svc = self.win.service
+        self.assertFalse(self.win.integrity_check.isChecked())
+        self.assertFalse(svc.verify_active())
+        s2 = list(svc.sessions.values())[-1]
+        self.assertEqual(s2.name, STUDENT)
+        self.assertFalse(s2.tampered)
+        self.assertFalse(s2.verified)
+        self.assertTrue(s2.connected)
+        self.assertTrue(s2.attempt_counted)
+        self.assertEqual(s2.current_index, 1)
+        self.assertEqual(svc.ip_tamper_blocked, set())
+        all_sessions = list(svc.sessions.values())
+        self.assertEqual(len(all_sessions), 3)   # 阶段 1 篡改 + 阶段 1b 封禁重连 + 阶段 2 放行后连接
+        self.assertEqual(sum(1 for x in all_sessions if x.tampered), 2)
+        self.assertFalse(any(x.attempt_counted for x in all_sessions[:2]))
+        rec = self.win._grade_records()[0]
+        self.assertEqual((rec.ip, rec.name, rec.integrity), ("127.0.0.1", STUDENT, "未校验"))
+        self.assertGreaterEqual(len(self.win._questions), 1)
 
 
 if __name__ == "__main__":

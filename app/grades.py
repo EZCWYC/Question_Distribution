@@ -42,7 +42,7 @@ COLUMNS: list[tuple[str, str, int]] = [
     ("started_at", "开始时间", 21),
     ("submitted_at", "提交/结束时间", 21),
     ("elapsed", "用时", 12),
-    ("client_id", "客户端会话 ID", 18),
+    ("integrity", "客户端完整性校验", 20),
 ]
 
 # 直接保存到磁盘的字段：写文件失败时不会破坏界面状态
@@ -75,7 +75,7 @@ class GradeRecord:
     started_at: float | None = None
     submitted_at: float | None = None
     elapsed_ms: int | None = None
-    client_id: str = ""
+    integrity: str = ""
 
     def value(self, key: str) -> Any:
         if key == "elapsed":
@@ -197,7 +197,7 @@ def write_grades_xlsx(
                 cell.alignment = _CENTER
             elif isinstance(value, str):
                 _put_text(cell, value)
-                cell.alignment = _LEFT if key in ("name", "progress", "elapsed", "client_id") else _CENTER
+                cell.alignment = _LEFT if key in ("name", "progress", "elapsed", "integrity") else _CENTER
             else:
                 cell.value = value
                 cell.alignment = _CENTER
