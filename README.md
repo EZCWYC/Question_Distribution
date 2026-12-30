@@ -192,6 +192,8 @@ python app.py
 
 从 [Releases](https://github.com/EZCWYC/Question_Distribution/releases) 下载 `QuestionDistributionServer.exe`，或本地执行 `build.bat` 自行构建。
 
+如github下载太慢，可从蓝奏云下载:https://wwbxq.lanzouq.com/iKYig4la411c 密码:qd
+
 ## 测试
 
 ```powershell
