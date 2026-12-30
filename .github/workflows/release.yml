@@ -1,0 +1,89 @@
+name: Build EXE and Create Release
+
+# 每次推送到 main（每个提交）都自动构建单文件 exe、递增版本号并创建一个新 Release，
+# 保证 GitHub Releases 的成品始终对应最新提交，且版本日期为本次提交的发布时间。
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install PySide6 openpyxl pyinstaller
+
+      - name: Build single-file EXE
+        shell: cmd
+        run: build.bat
+
+      - name: Smoke test EXE
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tmp = Join-Path $env:RUNNER_TEMP 'qd_smoke'
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          $p = Start-Process -FilePath 'dist\QuestionDistributionServer.exe' -ArgumentList '--smoke-export', $tmp -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "smoke-export failed: $($p.ExitCode)" }
+          if (-not (Test-Path (Join-Path $tmp 'smoke_grades.xlsx'))) { throw 'smoke_grades.xlsx not generated' }
+
+      - name: Compute next version
+        id: version
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $releases = gh release list --repo ${{ github.repository }} --limit 200 --json tagName | ConvertFrom-Json
+          $max = [version]'0.0.0'
+          foreach ($r in $releases) {
+            if ($r.tagName -match '^v(\d+)\.(\d+)\.(\d+)$') {
+              $v = [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])"
+              if ($v -gt $max) { $max = $v }
+            }
+          }
+          $next = "v$($max.Major).$($max.Minor).$($max.Build + 1)"
+          $short = "${{ github.sha }}".Substring(0, 7)
+          "tag=$next" >> $env:GITHUB_OUTPUT
+          "short_sha=$short" >> $env:GITHUB_OUTPUT
+          Write-Host "next version: $next ($short)"
+
+      - name: Create release and upload EXE
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ steps.version.outputs.tag }}"
+          $short = "${{ steps.version.outputs.short_sha }}"
+          $commitMsg = (git log -1 --pretty=%s)
+          $builtAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')
+          $notes = @"
+          如github下载太慢，可从蓝奏云下载:https://wwbxq.lanzouq.com/iKYig4la411c 密码:qd
+
+          ## 自动发布
+
+          - 提交：$short - $commitMsg
+          - 构建时间（UTC）：$builtAt
+          - 资产：QuestionDistributionServer.exe（Windows 单文件服务端，内置 PySide6、openpyxl、客户端 HTML 模板与示例题库）
+
+          **完整变更**：https://github.com/${{ github.repository }}/compare/${{ github.event.before }}...${{ github.sha }}
+          "@
+          gh release create $tag "dist\QuestionDistributionServer.exe" --repo ${{ github.repository }} --target ${{ github.sha }} --title $tag --notes $notes
