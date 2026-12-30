@@ -51,6 +51,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = 'Stop'
+          # 若当前提交已经存在版本标签（例如本地/手动补发的 Release），跳过创建，避免同一提交重复发版
+          $existingTags = @(git tag --points-at "${{ github.sha }}")
+          if ($existingTags.Count -gt 0) {
+            "skip=true" >> $env:GITHUB_OUTPUT
+            Write-Host "skip: commit already has tag(s): $($existingTags -join ', ')"
+            exit 0
+          }
+          "skip=false" >> $env:GITHUB_OUTPUT
           $releases = gh release list --repo ${{ github.repository }} --limit 200 --json tagName | ConvertFrom-Json
           $max = [version]'0.0.0'
           foreach ($r in $releases) {
@@ -66,6 +74,7 @@ jobs:
           Write-Host "next version: $next ($short)"
 
       - name: Create release and upload EXE
+        if: steps.version.outputs.skip != 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
