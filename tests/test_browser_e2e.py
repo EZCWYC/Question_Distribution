@@ -653,7 +653,7 @@ class BrowserE2ETests(unittest.TestCase):
         # 本轮没有消耗任何测试次数
         self.assertEqual(self.win.service.ip_attempts.get("127.0.0.1", 0), 1)  # 仅阶段 2 关闭校验后开始的那一次
 
-        # 阶段 2：关闭校验并开始新一轮后，同一篡改页面正常握手、拿到第 1 题；导出“客户端完整性校验”为“未校验”
+        # 阶段 2：关闭校验并开始新一轮后，同一篡改页面正常握手、拿到第 1 题；导出“客户端完整性校验”为“未开启校验”
         svc = self.win.service
         self.assertFalse(self.win.integrity_check.isChecked())
         self.assertFalse(svc.verify_active())
@@ -670,7 +670,7 @@ class BrowserE2ETests(unittest.TestCase):
         self.assertEqual(sum(1 for x in all_sessions if x.tampered), 2)
         self.assertFalse(any(x.attempt_counted for x in all_sessions[:2]))
         rec = self.win._grade_records()[0]
-        self.assertEqual((rec.ip, rec.name, rec.integrity), ("127.0.0.1", STUDENT, "未校验"))
+        self.assertEqual((rec.ip, rec.name, rec.integrity), ("127.0.0.1", STUDENT, "未开启校验"))
         self.assertGreaterEqual(len(self.win._questions), 1)
 
 

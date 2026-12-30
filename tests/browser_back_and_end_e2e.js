@@ -144,6 +144,8 @@ async function answerAll(cdp, total) {
   if (!welcome.lastText.includes("上一轮得分")) throw new Error("上轮分数文案异常: " + welcome.lastText);
   if (!welcome.lastText.includes(resultView.score)) throw new Error("上轮分数与结果不一致: " + JSON.stringify([welcome, resultView]));
   if (welcome.startDisabled) throw new Error("不限次数时开始按钮不应置灰: " + JSON.stringify(welcome));
+  const connAfterBack = await cdp.eval("document.getElementById('connText').textContent");
+  if (connAfterBack !== "已连接服务端") throw new Error("返回主界面后右上角应恢复“已连接服务端”: " + connAfterBack);
   log("返回主界面并显示上一轮分数：" + welcome.lastText.trim() + "  ok");
 
   // 服务端结束本轮考试：主界面应显示“考试已结束”，而不是次数提示
@@ -164,7 +166,39 @@ async function answerAll(cdp, total) {
   if (!restartRes.ok) throw new Error("通知服务端重新开始考试失败: " + restartRes.status);
   await waitFor(cdp, "!document.getElementById('attemptsText').textContent.includes('考试已结束')", 10000, "恢复可开始状态");
   await waitFor(cdp, "document.getElementById('startBtn').disabled === false", 10000, "开始按钮恢复可点");
+  const connAfterRestart = await cdp.eval("document.getElementById('connText').textContent");
+  if (connAfterRestart !== "已连接服务端") throw new Error("重新开始后右上角仍显示旧状态: " + connAfterRestart);
   log("新一轮开始后主界面恢复可开始  ok");
+  log("新一轮开始后右上角状态恢复：已连接服务端  ok");
+
+  // 再次作答并停留在结果页（右上角显示“测试已结束”）：老师停考后重新开始，
+  // 结果层应收起、回到欢迎页，右上角恢复为“已连接服务端”且“开始答题”可用
+  await cdp.eval("document.getElementById('startBtn').click()");
+  await waitFor(cdp, "document.getElementById('quiz').classList.contains('show')", 15000, "第二次作答第一题显示");
+  await answerAll(cdp, expectTotal);
+  await sleep(300);
+  const resultConn = await cdp.eval("document.getElementById('connText').textContent");
+  if (resultConn !== "测试已结束") throw new Error("结果页右上角应为“测试已结束”: " + resultConn);
+  const stopAgain = await fetch(stopCallback, { method: "POST" });
+  if (!stopAgain.ok) throw new Error("通知服务端停止考试失败: " + stopAgain.status);
+  await sleep(250);
+  const restartAgain = await fetch(startCallback, { method: "POST" });
+  if (!restartAgain.ok) throw new Error("通知服务端重新开始考试失败: " + restartAgain.status);
+  await waitFor(cdp, "document.getElementById('connText').textContent === '已连接服务端'", 10000, "结果页重新开始后右上角恢复");
+  const afterRestart = await cdp.eval(`(() => ({
+    resultShown: document.getElementById('resultOverlay').classList.contains('show'),
+    examShown: document.getElementById('examOverlay').classList.contains('show'),
+    welcomeDisplay: getComputedStyle(document.getElementById('welcome')).display,
+    startDisabled: document.getElementById('startBtn').disabled,
+    connText: document.getElementById('connText').textContent,
+  }))()`);
+  if (afterRestart.resultShown || afterRestart.examShown) {
+    throw new Error("结果页重新开始后结果/强制结束层应收起: " + JSON.stringify(afterRestart));
+  }
+  if (afterRestart.welcomeDisplay === "none" || afterRestart.startDisabled) {
+    throw new Error("结果页重新开始后应回到欢迎页且可开始答题: " + JSON.stringify(afterRestart));
+  }
+  log("停留在结果页时老师重新开始：右上角恢复“已连接服务端”，结果层收起可再次答题  ok");
 
   log("ALL_BACK_END_CHECKS_PASSED");
   ws.close();

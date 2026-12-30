@@ -97,6 +97,9 @@ async function openExplanationAndCheck(cdp, entryId, label, expectAllOk = true) 
   })()`);
   if (detail.count !== expectTotal) throw new Error(label + "：解析题数异常: " + JSON.stringify(detail));
   if (expectAllOk && !detail.allOk) throw new Error(label + "：全部答对应全部为 ok: " + JSON.stringify(detail));
+  if (expectAllOk && detail.rows.some((r) => r.includes("（未作答）"))) {
+    throw new Error(label + "：已提交的题目不应显示“（未作答）”: " + JSON.stringify(detail.rows));
+  }
   if (!expectAllOk && detail.allOk) throw new Error(label + "：刷新后未上报答案，不应全判对: " + JSON.stringify(detail));
   for (const text of detail.rows) {
     if (!text.includes("你的答案：") || !text.includes("正确答案：") ||
@@ -213,8 +216,8 @@ async function openExplanationAndCheck(cdp, entryId, label, expectAllOk = true) 
     throw new Error("刷新后不应自动进入答题/计时: " + JSON.stringify(still));
   }
   log("刷新后：入口仍可见、开始置灰、未自动答题计时  ok");
-  // 刷新后本会话尚未提交答案：解析仍可打开，题面/正确答案/解析完整（你的答案显示未作答）
-  await openExplanationAndCheck(cdp, "welcomeExplainBtn", "刷新后欢迎页解析", false);
+  // 刷新（重启客户端）后本会话本地没有作答记录：解析仍可打开，且服务端用已保存的提交答案回显“你的答案”（不应显示未作答）
+  await openExplanationAndCheck(cdp, "welcomeExplainBtn", "刷新后欢迎页解析");
 
   log("ALL_EXPLANATION_EXHAUSTED_CHECKS_PASSED");
   ws.close();

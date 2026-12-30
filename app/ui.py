@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QCheckBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QGroupBox,
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QRadioButton,
     QScrollArea,
     QSpinBox,
     QStackedWidget,
@@ -36,7 +38,12 @@ from PySide6.QtWidgets import (
 )
 
 from .client_builder import client_expected_hash, generate_client
-from .config import load_config, save_config
+from .config import (
+    DISPLAY_ORDER_SCORE,
+    DISPLAY_ORDER_SUBMIT,
+    load_config,
+    save_config,
+)
 from .grades import (
     FILE_PREFIX,
     FILE_SUFFIX,
@@ -64,6 +71,21 @@ from .server_core import (
 from .ws_server import WebSocketBridge
 
 APP_TITLE = "信息技术测试 · 题目分发服务端"
+
+# 服务端主界面“客户端列表”表头与列宽（第 0 列姓名自适应填满剩余宽度，其余为初始宽度）
+CLIENT_TABLE_HEADERS = (
+    "姓名",
+    "客户端 IP",
+    "测试进度",
+    "状态",
+    "分数",
+    "答对题数",
+    "总题数",
+    "开始时间",
+    "提交/结束时间",
+    "用时",
+)
+CLIENT_TABLE_WIDTHS = (None, 124, 82, 90, 84, 88, 70, 90, 110, 76)
 
 STYLE = """
 QMainWindow, QWidget#central, QStackedWidget { background: #f3f6fb; }
@@ -192,8 +214,9 @@ class MainWindow(QMainWindow):
     def __init__(self, config_path: Path | None = None, auto_start: bool = True, initial_port: int | None = None) -> None:
         super().__init__()
         self.setWindowTitle(APP_TITLE)
-        self.resize(1100, 760)
-        self.setMinimumSize(960, 680)
+        # 客户端列表新增多列后需要更宽的默认窗口；最小尺寸仍兼容常见笔记本屏幕
+        self.resize(1360, 780)
+        self.setMinimumSize(1240, 700)
         apply_light_theme(QApplication.instance())
         self.setStyleSheet(STYLE)
 
@@ -323,14 +346,10 @@ class MainWindow(QMainWindow):
         head.addStretch(1)
         layout.addLayout(head)
 
-        body = QHBoxLayout()
-        body.setSpacing(16)
-        layout.addLayout(body, 1)
-
-        # ===== 左列：考试控制 + 题库管理 =====
-        left = QVBoxLayout()
-        left.setSpacing(4)
-        body.addLayout(left, 1)
+        # ===== 顶部三栏：考试控制 | 题库管理 | 实时状态（并排压缩顶部高度，把更多空间让给下方列表） =====
+        top_row = QHBoxLayout()
+        top_row.setSpacing(14)
+        layout.addLayout(top_row)
 
         exam_box = QGroupBox("考试控制")
         exam = QVBoxLayout(exam_box)
@@ -361,7 +380,7 @@ class MainWindow(QMainWindow):
         self.exam_hint = QLabel("考试未开始：客户端可连接并完成握手，但不会收到题目数据。")
         self.exam_hint.setWordWrap(True)
         exam.addWidget(self.exam_hint)
-        left.addWidget(exam_box)
+        top_row.addWidget(exam_box, 3)
 
         bank_box = QGroupBox("题库管理")
         bank = QVBoxLayout(bank_box)
@@ -392,54 +411,126 @@ class MainWindow(QMainWindow):
         self.bank_info = QLabel("尚未导入题目文件")
         self.bank_info.setWordWrap(True)
         bank.addWidget(self.bank_info)
-        left.addWidget(bank_box)
-        left.addStretch(1)
-
-        # ===== 右列：实时状态 + 客户端列表 =====
-        right = QVBoxLayout()
-        right.setSpacing(4)
-        body.addLayout(right, 1)
+        top_row.addWidget(bank_box, 4)
 
         dash_box = QGroupBox("实时状态")
         dash = QVBoxLayout(dash_box)
         dash.setSpacing(6)
-        top = QHBoxLayout()
-        self.dash_title = QLabel("当前测试人：—", objectName="dashboardBig")
-        top.addWidget(self.dash_title)
-        top.addStretch(1)
-        dash.addLayout(top)
+        dash_top = QHBoxLayout()
+        self.dash_title = QLabel("正在测试人数：0 人", objectName="dashboardBig")
+        dash_top.addWidget(self.dash_title)
+        dash_top.addStretch(1)
+        dash.addLayout(dash_top)
         self.dash_sub = QLabel("在线客户端 0 人 · 已提交 0 人", objectName="subTitle")
         dash.addWidget(self.dash_sub)
-        right.addWidget(dash_box)
+        dash.addStretch(1)
+        top_row.addWidget(dash_box, 3)
 
+        # 客户端列表放到下方通栏并占据剩余高度：列数较多时不再挤在右半栏里
         table_box = QGroupBox("客户端列表")
         table_layout = QVBoxLayout(table_box)
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["姓名", "客户端 IP", "测试进度", "状态", "分数"])
+        self.table = QTableWidget(0, len(CLIENT_TABLE_HEADERS))
+        self.table.setHorizontalHeaderLabels(list(CLIENT_TABLE_HEADERS))
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(True)
+        self.table.setWordWrap(False)
         hh = self.table.horizontalHeader()
-        hh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        hh.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        hh.setSectionResizeMode(2, QHeaderView.Stretch)
-        hh.setSectionResizeMode(3, QHeaderView.Stretch)
-        hh.setSectionResizeMode(4, QHeaderView.ResizeToContents)
-        self.table.verticalHeader().setDefaultSectionSize(34)
+        hh.setMinimumSectionSize(64)
+        hh.setStretchLastSection(False)
+        # 姓名列自适应填满剩余宽度，其余列按内容长度给足固定宽度（可手动拖动调整）
+        hh.setSectionResizeMode(0, QHeaderView.Stretch)
+        for col, width in enumerate(CLIENT_TABLE_WIDTHS):
+            if col == 0:
+                continue
+            hh.setSectionResizeMode(col, QHeaderView.Interactive)
+            self.table.setColumnWidth(col, width)
+        self.table.verticalHeader().setDefaultSectionSize(36)
         table_layout.addWidget(self.table)
-        right.addWidget(table_box, 1)
+        layout.addWidget(table_box, 1)
 
         # 成绩导出：把当前一轮的成绩写成 Excel（.xlsx）表格
         export_row = QHBoxLayout()
+        self.btn_display_order = QPushButton("显示顺序")
+        self.btn_display_order.setToolTip("设置客户端列表的显示顺序：按提交时间 / 按成绩")
+        self.btn_display_order.clicked.connect(self._open_display_order_dialog)
+        export_row.addWidget(self.btn_display_order)
         self.btn_export = QPushButton("导出成绩")
         self.btn_export.setToolTip("把当前考试成绩导出为 Excel 表格（.xlsx）")
         self.btn_export.clicked.connect(self._export_grades)
         export_row.addWidget(self.btn_export)
         export_row.addStretch(1)
-        right.addLayout(export_row)
+        layout.addLayout(export_row)
         return page
+
+    def _open_display_order_dialog(self) -> None:
+        """“显示顺序”设置对话框：选择按提交时间或按成绩显示，点击“保存”后立即生效并写入配置。"""
+        dlg = QDialog(self)
+        dlg.setObjectName("displayOrderDialog")
+        dlg.setWindowTitle("显示顺序")
+        dlg.setModal(True)
+        dlg.setMinimumWidth(430)
+        layout = QVBoxLayout(dlg)
+        layout.setContentsMargins(22, 18, 22, 16)
+        layout.setSpacing(8)
+        layout.addWidget(QLabel("选择客户端列表的显示顺序："))
+
+        rb_submit = QRadioButton("按提交时间显示")
+        rb_submit.setObjectName("displayOrderSubmit")
+        rb_submit.setToolTip("优先显示最先提交的人")
+        layout.addWidget(rb_submit)
+        hint_submit = QLabel(
+            "优先显示最先提交的人；测试完成的人排在前（按提交时间从早到晚），"
+            "正在测试或其他状态显示在下方，相同状态排在一起。"
+        )
+        hint_submit.setWordWrap(True)
+        layout.addWidget(hint_submit)
+
+        rb_score = QRadioButton("按成绩显示")
+        rb_score.setObjectName("displayOrderScore")
+        rb_score.setToolTip("先显示最高分")
+        layout.addWidget(rb_score)
+        hint_score = QLabel(
+            "先显示最高分；优先显示测试完成的人，正在测试或其他状态显示在下方，相同状态显示在一起。"
+        )
+        hint_score.setWordWrap(True)
+        layout.addWidget(hint_score)
+
+        current = self.cfg.get("display_order", DISPLAY_ORDER_SUBMIT)
+        rb_submit.setChecked(current != DISPLAY_ORDER_SCORE)
+        rb_score.setChecked(current == DISPLAY_ORDER_SCORE)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        btn_cancel = QPushButton("取消")
+        btn_save = QPushButton("保存", objectName="primaryBtn")
+        btn_save.setDefault(True)
+        buttons.addWidget(btn_cancel)
+        buttons.addWidget(btn_save)
+        layout.addSpacing(4)
+        layout.addLayout(buttons)
+
+        btn_cancel.clicked.connect(dlg.reject)
+
+        def save() -> None:
+            mode = DISPLAY_ORDER_SCORE if rb_score.isChecked() else DISPLAY_ORDER_SUBMIT
+            self.cfg["display_order"] = mode
+            self._save_cfg()
+            self.refresh_table()
+            label = "按成绩显示" if mode == DISPLAY_ORDER_SCORE else "按提交时间显示"
+            self._set_status(f"已保存显示顺序：{label}")
+            dlg.accept()
+
+        btn_save.clicked.connect(save)
+        # 保存引用：测试可在模态窗口打开期间操作选项/点击保存
+        self.display_order_dialog = dlg
+        self.display_order_submit_radio = rb_submit
+        self.display_order_score_radio = rb_score
+        self.display_order_save_btn = btn_save
+        self.display_order_cancel_btn = btn_cancel
+        dlg.exec()
 
     def _build_settings_page(self) -> QWidget:
         # 设置项较多，放进滚动区：窗口高度不足时出现滚动条，标签不再被纵向挤压/重叠
@@ -575,16 +666,17 @@ class MainWindow(QMainWindow):
         self.explain_check.setToolTip("开启后，教师点击“停止考试”后考生可在客户端查看答案正误与题目解析")
         self.explain_check.toggled.connect(self._on_explain_toggled)
         ex.addWidget(self.explain_check)
-        self.explain_exhausted_check = QCheckBox("允许考试尝试次数用完后查看解析")
-        self.explain_exhausted_check.setToolTip("开启后，同一 IP 的测试次数用完后，考生无需等教师停止考试即可查看解析")
-        self.explain_exhausted_check.toggled.connect(self._on_explain_exhausted_toggled)
-        ex.addWidget(self.explain_exhausted_check)
         self.explain_hint = QLabel(
             "开启后，考试结束（教师点击“停止考试”）后，考生可在客户端点击“查看解析”查看每道题的正确答案、"
             "自己的作答是否正确以及题目解析。考试进行中不提供解析内容。"
         )
         self.explain_hint.setWordWrap(True)
         ex.addWidget(self.explain_hint)
+        # 两个解析开关各自的说明紧跟在对应开关下方，避免所有说明堆在分组底部难以对应
+        self.explain_exhausted_check = QCheckBox("允许考试尝试次数用完后查看解析")
+        self.explain_exhausted_check.setToolTip("开启后，同一 IP 的测试次数用完后，考生无需等教师停止考试即可查看解析")
+        self.explain_exhausted_check.toggled.connect(self._on_explain_exhausted_toggled)
+        ex.addWidget(self.explain_exhausted_check)
         self.explain_exhausted_hint = QLabel(
             "开启后，同一 IP 的测试次数用完后即可查看解析，即使教师尚未停止本轮考试；"
             "正在作答最后一次考试期间不可提前查看。"
@@ -601,17 +693,17 @@ class MainWindow(QMainWindow):
         self.integrity_check.setToolTip("开启后，客户端输入姓名后上报姓名与自身哈希，由服务端校验客户端是否被篡改")
         self.integrity_check.toggled.connect(self._on_integrity_toggled)
         itg.addWidget(self.integrity_check)
+        self.integrity_hint = QLabel(
+            "开启后，考生打开客户端先输入姓名，再上报姓名与客户端哈希由服务端校验："
+            "哈希一致显示“校验通过”并正常开考；不一致显示“检测到篡改”并在客户端提示、由服务端断开连接。"
+            "关闭后不校验客户端哈希，任何客户端均可握手作答，导出成绩的完整性列显示“未开启校验”。"
+        )
+        self.integrity_hint.setWordWrap(True)
+        itg.addWidget(self.integrity_hint)
         self.block_tampered_check = QCheckBox("检测到篡改单轮考试禁止再次连接")
         self.block_tampered_check.setToolTip("开启后，某台电脑在本轮被检测到篡改，本轮考试内该 IP 再次连接一律拒绝")
         self.block_tampered_check.toggled.connect(self._on_block_tampered_toggled)
         itg.addWidget(self.block_tampered_check)
-        self.integrity_hint = QLabel(
-            "开启后，考生打开客户端先输入姓名，再上报姓名与客户端哈希由服务端校验："
-            "哈希一致显示“校验通过”并正常开考；不一致显示“检测到篡改”并在客户端提示、由服务端断开连接。"
-            "关闭后不校验客户端哈希，任何客户端均可握手作答。"
-        )
-        self.integrity_hint.setWordWrap(True)
-        itg.addWidget(self.integrity_hint)
         self.block_tampered_hint = QLabel(
             "开启后，检测到篡改的客户端所在 IP 在本轮考试内禁止再次连接（即使换回原始客户端也会被拒绝），"
             "直到老师重新点击“开始考试”开启新一轮才解除。关闭后仅拒绝被篡改的那条连接，同 IP 仍可重连。"
@@ -736,10 +828,13 @@ class MainWindow(QMainWindow):
         self._set_status("已开启打乱出题顺序：下一位开始测试的考生将拿到不同顺序" if checked else "已关闭打乱出题顺序")
 
     def _push_limits_to_clients(self) -> None:
-        """把最新的解析开关/考试态立即推给所有在线客户端（客户端据此刷新“查看解析”入口）。"""
+        """把最新的解析开关/考试态立即推给允许接收的在线客户端（客户端据此刷新“查看解析”入口）。
+
+        已判定篡改/封禁或尚未通过完整性校验的会话不推送：不给被拒客户端发送剩余次数等无用数据。
+        """
         now = time.time()
         for cid, s in list(self.service.sessions.items()):
-            if not s.connected:
+            if not self.service.should_push(s):
                 continue
             self.bridge.send_json(cid, self.service._limits_message(s, now))
 
@@ -1225,7 +1320,41 @@ class MainWindow(QMainWindow):
                 # 但被判定为篡改的新会话必须显示出来（带姓名与“检测到篡改”），便于老师看到是谁被拒
                 continue
             merged[s.ip] = s
-        return list(merged.values())
+        return self._apply_display_order(list(merged.values()))
+
+    def _apply_display_order(self, rows: list[Any]) -> list[Any]:
+        """按“显示顺序”设置对客户端列表行排序（同一 IP 已合并为一行）。
+
+        两种模式都把测试完成的人排在前面，正在测试及其他状态排在下方，相同状态排在一起：
+        - 按提交时间显示（默认）：已完成（已结束 → 已超时）内按提交/结束时间从早到晚（最先提交的最前）；
+        - 按成绩显示：已完成内先按分数从高到低，同分按提交时间从早到晚；
+        - 其余状态依次为：答题中 → 等待开始 → 已连接 → 次数已用完 → 检测到篡改 → 已断开，
+          同状态内保持原有顺序（超时同样按提交/结束时间或分数排序）。
+        """
+        mode = self.cfg.get("display_order", DISPLAY_ORDER_SUBMIT)
+        if mode not in (DISPLAY_ORDER_SUBMIT, DISPLAY_ORDER_SCORE):
+            mode = DISPLAY_ORDER_SUBMIT
+        status_rank = {
+            STATUS_FINISHED: 0,
+            STATUS_TIMEOUT: 1,
+            STATUS_ANSWERING: 2,
+            STATUS_WAITING: 3,
+            STATUS_CONNECTED: 4,
+            STATUS_REJECTED: 5,
+            "检测到篡改": 6,
+            STATUS_DISCONNECTED: 7,
+        }
+
+        def sort_key(item: tuple[int, Any]) -> tuple[Any, ...]:
+            idx, s = item
+            status = self._session_view(s)["status"]
+            rank = status_rank.get(status, 99)
+            submitted = s.submitted_at if s.submitted_at is not None else float("inf")
+            if mode == DISPLAY_ORDER_SCORE:
+                return (rank, -float(s.score or 0), submitted, idx)
+            return (rank, submitted, idx)
+
+        return [s for _, s in sorted(enumerate(rows), key=sort_key)]
 
     def _session_view(self, s: Any) -> dict[str, Any]:
         """把会话换算成界面/导出共用的状态文字、进度与分数。"""
@@ -1271,13 +1400,9 @@ class MainWindow(QMainWindow):
     def refresh_table(self) -> None:
         rows = self._visible_sessions()
 
-        # 当前测试人：优先显示正在答题的人，其次是最近提交/最近开始的人
+        # 正在测试人数：已连接、已点击开始答题且尚未交卷/超时结束/被拒/被篡改的客户端数（同一 IP 只算 1 人）
         active = [s for s in rows if s.connected and not s.finished and not getattr(s, "tampered", False) and s.started_at is not None]
-        if active:
-            cur = max(active, key=lambda s: s.started_at or 0)
-            self.dash_title.setText(f"当前测试人：{cur.name or '未填写姓名'}")
-        else:
-            self.dash_title.setText("当前测试人：—")
+        self.dash_title.setText(f"正在测试人数：{len(active)} 人")
         # 在线人数按原始会话统计：同一 IP 有多个连接只算 1 人（即使列表行保留的是该 IP 上一轮已完成成绩）
         online = len({
             s.ip for s in self.service.sessions.values()
@@ -1288,16 +1413,64 @@ class MainWindow(QMainWindow):
 
         self._row_ids = [s.client_id for s in rows]
         self.table.setRowCount(len(rows))
+        total_q = self.service.state.total
         for row, s in enumerate(rows):
             view = self._session_view(s)
-            values = [s.name or "—", s.ip, view["progress"], view["status"], view["score"]]
+            graded = view["status"] in (STATUS_FINISHED, STATUS_TIMEOUT)
+            values = [
+                s.name or "—",
+                s.ip,
+                view["progress"],
+                view["status"],
+                view["score"],
+                str(s.correct) if graded else "—",
+                str(total_q) if total_q else "—",
+                self._fmt_clock(s.started_at),
+                self._fmt_clock(s.submitted_at) if graded else "—",
+                self._fmt_elapsed_ms(s.elapsed_ms) if graded else "—",
+            ]
+            tooltips = {
+                1: s.ip,
+                7: self._fmt_clock_tooltip(s.started_at),
+                8: self._fmt_clock_tooltip(s.submitted_at) if graded else "",
+            }
             for col, text in enumerate(values):
                 item = QTableWidgetItem(text)
                 item.setTextAlignment(Qt.AlignCenter)
                 if col == 0:
                     item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
                 item.setForeground(view["color"])
+                tip = tooltips.get(col, "")
+                if tip:
+                    item.setToolTip(tip)
                 self.table.setItem(row, col, item)
+
+    @staticmethod
+    def _fmt_clock(ts: float | None) -> str:
+        """列表时间列：显示本机时区的 时:分:秒（完整日期时间见单元格悬停提示）。"""
+        if ts is None:
+            return "—"
+        try:
+            return datetime.fromtimestamp(float(ts)).strftime("%H:%M:%S")
+        except (OverflowError, OSError, ValueError):
+            return "—"
+
+    @staticmethod
+    def _fmt_clock_tooltip(ts: float | None) -> str:
+        if ts is None:
+            return ""
+        try:
+            return datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d %H:%M:%S")
+        except (OverflowError, OSError, ValueError):
+            return ""
+
+    @staticmethod
+    def _fmt_elapsed_ms(ms: int | None) -> str:
+        """列表“用时”列：与导出的用时格式一致（分:秒）。"""
+        if ms is None or ms < 0:
+            return "—"
+        seconds = int(ms // 1000)
+        return f"{seconds // 60:02d}:{seconds % 60:02d}"
 
     # ------------------------------------------------------------------ 导出成绩
     def _grade_records(self) -> list[GradeRecord]:
@@ -1328,7 +1501,9 @@ class MainWindow(QMainWindow):
         return records
 
     def _integrity_text(self, s: Any) -> str:
-        """成绩表“客户端完整性校验”列：检测到篡改 / 校验通过 / 未校验。"""
+        """成绩表“客户端完整性校验”列：未开启校验 / 检测到篡改 / 校验通过 / 未校验。"""
+        if not self.service.verify_active():
+            return "未开启校验"
         if getattr(s, "tampered", False):
             return "检测到篡改"
         if getattr(s, "verified", False):

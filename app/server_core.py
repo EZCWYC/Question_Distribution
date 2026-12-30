@@ -135,6 +135,9 @@ class ExamService:
         # 只保存在内存中，不写磁盘：服务端重启后即清空，不会再显示重启前的上一轮得分；
         # 老师开始新一轮（start_exam）时同样清空。
         self.ip_last_scores: dict[str, int] = {}
+        # 本次服务端运行期间各 IP 最近一次交卷提交的答案：同一 IP 重启/刷新客户端后新会话没有本地作答记录，
+        # 查看解析时仍用这里保存的答案显示“你的答案”（不写磁盘，开始新一轮/重置时清空）。
+        self.ip_last_answers: dict[str, dict[Any, str]] = {}
         # 教师结束考试时冻结的各 IP 本轮题序（下标列表）；新开一轮或重新加载时清空
         self._frozen_orders: dict[str, list[int]] = {}
 
@@ -182,6 +185,19 @@ class ExamService:
         """当前是否真正执行完整性校验：设置开启且服务端持有期望哈希。"""
         return bool(self.state.verify_integrity and self.expected_client_hash is not None)
 
+    def should_push(self, s: ClientSession) -> bool:
+        """是否允许向该会话主动推送考试通知/限制载荷。
+
+        - 已断开或被判定篡改（含被封禁重连）的会话不接收：它们只应收到最小的拒绝错误并断开，
+          不再发送剩余次数、题序解析、上一轮得分等无用数据；
+        - 开启完整性校验时，尚未通过 hello 校验的会话（仅姓名探测/未完成握手）也不接收。
+        """
+        if not s.connected or getattr(s, "tampered", False):
+            return False
+        if self.verify_active() and not s.verified:
+            return False
+        return True
+
     def reset_exam_round(self) -> None:
         """重置本轮“已开始/已结束”状态（切换题库、重启监听时调用）。
 
@@ -193,6 +209,7 @@ class ExamService:
         self.ip_tamper_blocked.clear()
         # 切换题库 / 重启监听（界面“应用并重启监听”）同样算重置本轮：上一轮得分不再显示
         self.ip_last_scores.clear()
+        self.ip_last_answers.clear()
 
     def start_exam(self, questions: list[dict[str, Any]], points_per_question: int) -> None:
         """开始一场新考试：清空上一轮成绩与进度，状态置为进行中。"""
@@ -206,6 +223,7 @@ class ExamService:
         self.ip_tamper_blocked.clear()
         self.ip_names.clear()
         self.ip_last_scores.clear()
+        self.ip_last_answers.clear()
         for s in self.sessions.values():
             s.name = ""
             s.finished = False
@@ -240,7 +258,7 @@ class ExamService:
         now = time.time()
         out: list[tuple[str, dict[str, Any]]] = []
         for s in self.sessions.values():
-            if not s.connected:
+            if not self.should_push(s):
                 continue
             payload: dict[str, Any] = {"type": "exam_stopped", "message": EXAM_STOPPED}
             # 带上最新限制/状态：客户端无需再请求即可把主界面切成“考试已结束”
@@ -253,7 +271,7 @@ class ExamService:
         now = time.time() if now is None else float(now)
         out: list[tuple[str, dict[str, Any]]] = []
         for s in self.sessions.values():
-            if not s.connected:
+            if not self.should_push(s):
                 continue
             payload: dict[str, Any] = {"type": "exam_started", "message": "考试已开始", "name": s.name}
             payload.update(self._limits_payload(s, now))
@@ -320,6 +338,8 @@ class ExamService:
         s.elapsed_ms = max(0, int((now - s.started_at) * 1000))
         # 超时自动结算为 0 分：同样记为最近一次完成测试的得分，重开客户端可回显
         self.ip_last_scores[s.ip] = 0
+        # 本次作答超时（未交卷）：清掉该 IP 此前保存的已提交答案，避免重启客户端后仍显示上一次的答案
+        self.ip_last_answers[s.ip] = dict(s.answers)
         payload: dict[str, Any] = {"type": "exam_timeout", "message": TIME_UP, "elapsed_ms": s.elapsed_ms}
         # 带上剩余次数等状态：客户端据此提示还能不能重测
         payload.update(self._limits_payload(s, now))
@@ -517,12 +537,15 @@ class ExamService:
         if not isinstance(mtype, str):
             return [(client_id, self._error("消息缺少 type 字段"))]
 
+        # 已被判定篡改的会话永不恢复：之后即使老师关闭完整性校验，也只返回最小拒绝错误，
+        # 不再返回任何限制/业务数据（不向被判定篡改的客户端下发剩余次数等无用内容）。
+        if getattr(s, "tampered", False) and mtype != "hello":
+            return [(client_id, self._reject_tampered(s))]
+
         # 客户端完整性校验：启用后，任何未通过 hello 哈希校验的会话都不能继续（含跳过 hello 直接发请求）；
         # get_name 只是查询该 IP 是否已有姓名（不含姓名/哈希），在校验前放行
         verify = self.verify_active()
         if verify and mtype not in ("hello", "get_name"):
-            if s.tampered:
-                return [(client_id, self._reject_tampered(s))]
             if not s.verified:
                 # 新连接来自本轮被封禁的 IP（且不是已被判定篡改的那条会话）：返回封禁提示
                 was_blocked = bool(self.state.block_tampered_reconnect and s.ip in self.ip_tamper_blocked)
@@ -542,10 +565,10 @@ class ExamService:
                 if entered:
                     s.name = entered
                     self.ip_names[s.ip] = entered
+            if s.tampered:
+                # 已被判定篡改并拒绝的会话：即使之后关闭校验、补发 hello/正确哈希也不恢复
+                return [(client_id, self._reject_tampered(s))]
             if verify:
-                if s.tampered:
-                    # 已被判定篡改并拒绝的会话：即使补发正确哈希也不恢复
-                    return [(client_id, self._reject_tampered(s))]
                 if self.state.block_tampered_reconnect and s.ip in self.ip_tamper_blocked:
                     # 本轮已被判定篡改的 IP 重新连接：即使换回原版客户端、带正确哈希也不放行；
                     # 返回封禁提示（姓名已在上面保存，标记该会话便于后端显示）
@@ -835,6 +858,8 @@ class ExamService:
         s.elapsed_ms = self._elapsed_ms(message, s, now)
         # 记录该 IP 本轮最近一次完成测试的得分：之后刷新或重新打开客户端，握手即可回显“上一轮得分”
         self.ip_last_scores[s.ip] = s.score
+        # 保存该 IP 本轮最近一次交卷的答案：之后重启/刷新客户端（本地无作答记录）查看解析仍显示“你的答案”
+        self.ip_last_answers[s.ip] = dict(answered)
         self._changed()
 
         payload: dict[str, Any] = {
@@ -884,8 +909,16 @@ class ExamService:
                     continue
                 val = item.get("answer", "")
                 answered[qid] = val.strip() if isinstance(val, str) else ""
+        # 服务端保存的本轮已提交答案为权威：当前会话刚交卷用 s.answers；
+        # 同一 IP 答题完成后重启/刷新客户端时新会话没有 s.answers（本地 lastAnswers 也为空），
+        # 用该 IP 最近一次交卷保存的答案，解析中仍能显示实际选择的“你的答案”而不是“（未作答）”。
+        saved_answers: dict[Any, str] | None = None
         if s.finished and s.answers:
-            answered.update(s.answers)
+            saved_answers = s.answers
+        elif self.ip_last_answers.get(s.ip):
+            saved_answers = self.ip_last_answers.get(s.ip)
+        if saved_answers:
+            answered.update(saved_answers)
         frozen = self._frozen_orders.get(s.ip)
         if frozen is not None and len(frozen) == self.state.total:
             # 本轮结束前实际拿到的题序：刷新/重连后仍按同一顺序展示解析，不再随机新顺序

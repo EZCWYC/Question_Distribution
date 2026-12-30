@@ -22,7 +22,7 @@ if str(ROOT) not in sys.path:
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QStackedWidget, QSpinBox
+from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QLabel, QStackedWidget, QSpinBox
 from websockets.sync.client import connect
 
 from app.client_builder import client_expected_hash
@@ -297,6 +297,262 @@ class UiFeatureTests(unittest.TestCase):
         self.assertEqual(win.table.rowCount(), 1)
         texts = [win.table.item(0, c).text() for c in range(5)]
         self.assertEqual(texts[3], "次数已用完")
+
+    # ---- 客户端列表新增列：表头、值格式、列宽与布局 ----
+    def test_client_table_has_extended_columns_values_and_width(self):
+        from datetime import datetime
+        from PySide6.QtWidgets import QHeaderView
+        from app.ui import CLIENT_TABLE_HEADERS, CLIENT_TABLE_WIDTHS
+
+        win = self.win
+        expected_headers = [
+            "姓名", "客户端 IP", "测试进度", "状态", "分数",
+            "答对题数", "总题数", "开始时间", "提交/结束时间", "用时",
+        ]
+        self.assertEqual(list(CLIENT_TABLE_HEADERS), expected_headers)
+        self.assertEqual(win.table.columnCount(), 10)
+        headers = [win.table.horizontalHeaderItem(c).text() for c in range(win.table.columnCount())]
+        self.assertEqual(headers, expected_headers)
+        # 姓名列自适应填满，其余列给足宽度并保留手动拖动调整
+        hh = win.table.horizontalHeader()
+        self.assertEqual(hh.sectionResizeMode(0), QHeaderView.Stretch)
+        for col in range(1, 10):
+            self.assertEqual(hh.sectionResizeMode(col), QHeaderView.Interactive, col)
+            self.assertEqual(win.table.columnWidth(col), CLIENT_TABLE_WIDTHS[col], col)
+            self.assertGreaterEqual(win.table.columnWidth(col), 64, col)
+        # 默认窗口加宽；列表通栏在控制区下方并占据剩余高度（不再是右半栏里的一条窄表）
+        self.assertGreaterEqual(win.width(), 1300)
+        self.assertGreaterEqual(win.minimumWidth(), 1180)
+        win.show()
+        QApplication.processEvents()
+        self.assertGreaterEqual(win.table.width(), 900)
+        self.assertGreaterEqual(win.table.height(), 220)
+        win.hide()
+
+        svc = win.service
+        total = len(win._questions)
+        svc.start_exam(win._questions, 5)
+        svc.client_connected("c1", "10.0.0.5")
+        svc.handle("c1", "10.0.0.5", hello_payload())
+        svc.handle("c1", "10.0.0.5", {"type": "set_name", "name": "张三", "new_attempt": True})
+        svc.handle("c1", "10.0.0.5", {"type": "get_question", "index": 1})
+        win.refresh_table()
+        s = svc.sessions["c1"]
+        row = [win.table.item(0, c).text() for c in range(10)]
+        self.assertEqual(row[:2], ["张三", "10.0.0.5"])
+        self.assertEqual(row[3], "答题中")
+        # 答题中：答对题数/提交结束时间/用时暂无数据；总题数已知，开始时间已记录
+        self.assertEqual((row[5], row[6], row[8], row[9]), ("—", str(total), "—", "—"))
+        self.assertEqual(row[7], datetime.fromtimestamp(s.started_at).strftime("%H:%M:%S"))
+        self.assertEqual(
+            win.table.item(0, 7).toolTip(),
+            datetime.fromtimestamp(s.started_at).strftime("%Y-%m-%d %H:%M:%S"),
+        )
+
+        # 交卷后：答对题数、总题数、开始时间、提交/结束时间、用时全部显示
+        answers = [{"id": q["id"], "answer": q["answer"]} for q in win._questions]
+        res = svc.handle("c1", "10.0.0.5", {"type": "submit", "answers": answers})[0][1]
+        self.assertEqual(res["type"], "result")
+        win.refresh_table()
+        row = [win.table.item(0, c).text() for c in range(10)]
+        self.assertEqual(row[3], "已结束")
+        self.assertEqual(row[4], f"分数：{total * 5}")
+        self.assertEqual((row[5], row[6]), (str(total), str(total)))
+        self.assertEqual(row[7], datetime.fromtimestamp(s.started_at).strftime("%H:%M:%S"))
+        self.assertEqual(row[8], datetime.fromtimestamp(s.submitted_at).strftime("%H:%M:%S"))
+        self.assertRegex(row[9], r"^\d{2}:\d{2}$")
+        self.assertEqual(
+            win.table.item(0, 8).toolTip(),
+            datetime.fromtimestamp(s.submitted_at).strftime("%Y-%m-%d %H:%M:%S"),
+        )
+
+    # ---- 设置页：每个开关的功能说明紧跟在对应开关下方 ----
+    def test_hints_follow_their_corresponding_controls(self):
+        win = self.win
+        ex = win.explain_check.parentWidget().layout()
+        self.assertEqual(ex.indexOf(win.explain_check) + 1, ex.indexOf(win.explain_hint))
+        self.assertEqual(ex.indexOf(win.explain_exhausted_check) + 1, ex.indexOf(win.explain_exhausted_hint))
+        self.assertLess(ex.indexOf(win.explain_hint), ex.indexOf(win.explain_exhausted_check))
+        itg = win.integrity_check.parentWidget().layout()
+        self.assertEqual(itg.indexOf(win.integrity_check) + 1, itg.indexOf(win.integrity_hint))
+        self.assertEqual(itg.indexOf(win.block_tampered_check) + 1, itg.indexOf(win.block_tampered_hint))
+        self.assertLess(itg.indexOf(win.integrity_hint), itg.indexOf(win.block_tampered_check))
+
+    # ---- 实时状态显示正在测试人数（不是当前测试人姓名） ----
+    def test_dashboard_shows_count_of_people_currently_testing(self):
+        win = self.win
+        svc = win.service
+        self.assertEqual(win.dash_title.text(), "正在测试人数：0 人")
+        answers = [{"id": q["id"], "answer": q["answer"]} for q in win._questions]
+        svc.start_exam(win._questions, 5)
+        # 刚连接/等待开始（尚未点开始答题）：不算正在测试
+        svc.client_connected("c1", "10.0.0.5")
+        svc.handle("c1", "10.0.0.5", hello_payload())
+        self.assertEqual(win.dash_title.text(), "正在测试人数：0 人")
+        # 开始答题：1 人
+        svc.handle("c1", "10.0.0.5", {"type": "set_name", "name": "张三", "new_attempt": True})
+        self.assertEqual(win.dash_title.text(), "正在测试人数：1 人")
+        # 第二人开始答题：2 人
+        svc.client_connected("c2", "10.0.0.6")
+        svc.handle("c2", "10.0.0.6", hello_payload())
+        svc.handle("c2", "10.0.0.6", {"type": "set_name", "name": "李四", "new_attempt": True})
+        self.assertEqual(win.dash_title.text(), "正在测试人数：2 人")
+        # 只连上等待开始/已断开的客户端不计入
+        svc.client_connected("c3", "10.0.0.7")
+        svc.handle("c3", "10.0.0.7", hello_payload())
+        self.assertEqual(win.dash_title.text(), "正在测试人数：2 人")
+        # 交卷结束一人：剩 1 人
+        svc.handle("c1", "10.0.0.5", {"type": "submit", "answers": answers})
+        self.assertEqual(win.dash_title.text(), "正在测试人数：1 人")
+        # 另一名正在测试者断开：0 人
+        svc.client_disconnected("c2")
+        self.assertEqual(win.dash_title.text(), "正在测试人数：0 人")
+        # 界面不再显示任何“当前测试人：<姓名>”文本
+        self.assertNotIn("当前测试人", win.dash_title.text())
+
+    # ---- 显示顺序按钮：对话框选项、保存并持久化 ----
+    def test_display_order_button_opens_dialog_and_saves_mode(self):
+        win = self.win
+        self.assertEqual(win.btn_display_order.text(), "显示顺序")
+        self.assertTrue(win.page_manage.isAncestorOf(win.btn_display_order))
+        self.assertIn("显示顺序", win.btn_display_order.toolTip())
+        self.assertEqual(load_config(self.cfg_path)["display_order"], "submit_time")
+
+        seen: dict = {}
+
+        def interact():
+            seen["visible"] = win.display_order_dialog.isVisible()
+            seen["title"] = win.display_order_dialog.windowTitle()
+            seen["submit_text"] = win.display_order_submit_radio.text()
+            seen["score_text"] = win.display_order_score_radio.text()
+            seen["submit_checked"] = win.display_order_submit_radio.isChecked()
+            seen["score_checked"] = win.display_order_score_radio.isChecked()
+            seen["save_text"] = win.display_order_save_btn.text()
+            win.display_order_score_radio.setChecked(True)
+            win.display_order_save_btn.click()
+
+        QTimer.singleShot(0, interact)
+        win.btn_display_order.click()
+        self.assertTrue(seen.get("visible"))
+        self.assertEqual(seen.get("title"), "显示顺序")
+        self.assertEqual((seen.get("submit_text"), seen.get("score_text")), ("按提交时间显示", "按成绩显示"))
+        self.assertEqual((seen.get("submit_checked"), seen.get("score_checked")), (True, False))
+        self.assertEqual(seen.get("save_text"), "保存")
+        labels = " ".join(lb.text() for lb in win.display_order_dialog.findChildren(QLabel))
+        self.assertIn("优先显示最先提交的人", labels)
+        self.assertIn("先显示最高分", labels)
+        self.assertIn("相同状态显示在一起", labels)
+        # 保存后立即写配置并对当前列表生效
+        self.assertEqual(load_config(self.cfg_path)["display_order"], "score")
+        self.assertEqual(win.cfg["display_order"], "score")
+        self.assertIn("按成绩显示", win.statusBar().currentMessage())
+
+        # 再次打开：已选中“按成绩显示”；点取消不改变设置
+        def reopen_and_cancel():
+            self.assertTrue(win.display_order_score_radio.isChecked())
+            self.assertFalse(win.display_order_submit_radio.isChecked())
+            win.display_order_cancel_btn.click()
+
+        QTimer.singleShot(0, reopen_and_cancel)
+        win.btn_display_order.click()
+        self.assertEqual(load_config(self.cfg_path)["display_order"], "score")
+        self.assertEqual(win.cfg["display_order"], "score")
+
+    # ---- 显示顺序排序：按提交时间 / 按成绩，测试完成的人在前、同状态排一起 ----
+    def test_display_order_sorts_by_submit_time_and_by_score(self):
+        win = self.win
+        svc = win.service
+        qs = win._questions
+        total = len(qs)
+
+        def answers_right(k: int) -> list[dict]:
+            result = []
+            for i, q in enumerate(qs):
+                if i < k:
+                    ans = q["answer"]
+                else:
+                    wrong = [o for o in q["options"] if o != q["answer"]]
+                    ans = wrong[0] if wrong else q["answer"]
+                result.append({"id": q["id"], "answer": ans})
+            return result
+
+        svc.start_exam(qs, 5)
+
+        def start(cid: str, ip: str, name: str, now: float) -> None:
+            svc.client_connected(cid, ip)
+            self.assertEqual(svc.handle(cid, ip, hello_payload())[0][1]["type"], "handshake")
+            self.assertEqual(
+                svc.handle(cid, ip, {"type": "set_name", "name": name, "new_attempt": True}, now=now)[0][1]["type"],
+                "name_ack",
+            )
+
+        # 连接顺序：张三、李四、王五（已结束）、赵六、周九（答题中）、钱七（等待开始）
+        start("c_zhang", "10.0.0.1", "张三", 10)
+        self.assertEqual(
+            svc.handle("c_zhang", "10.0.0.1", {"type": "submit", "answers": answers_right(3)}, now=300)[0][1]["score"],
+            15,
+        )
+        start("c_li", "10.0.0.2", "李四", 11)
+        self.assertEqual(
+            svc.handle("c_li", "10.0.0.2", {"type": "submit", "answers": answers_right(total)}, now=200)[0][1]["score"],
+            total * 5,
+        )
+        start("c_wang", "10.0.0.3", "王五", 12)
+        self.assertEqual(
+            svc.handle("c_wang", "10.0.0.3", {"type": "submit", "answers": answers_right(1)}, now=100)[0][1]["score"],
+            5,
+        )
+        start("c_zhao", "10.0.0.4", "赵六", 150)
+        svc.handle("c_zhao", "10.0.0.4", {"type": "get_question", "index": 1}, now=151)
+        start("c_zhou", "10.0.0.5", "周九", 120)
+        svc.handle("c_zhou", "10.0.0.5", {"type": "get_question", "index": 1}, now=121)
+        svc.client_connected("c_qian", "10.0.0.6")
+        self.assertEqual(
+            svc.handle("c_qian", "10.0.0.6", {
+                "type": "hello", "name": "钱七", "client_hash": client_expected_hash(),
+            })[0][1]["type"],
+            "handshake",
+        )
+
+        # 默认“按提交时间显示”：已结束按提交时间从早到晚（王五 100、李四 200、张三 300），
+        # 然后答题中（同状态排一起），最后等待开始
+        win.refresh_table()
+        names = lambda: [win.table.item(r, 0).text() for r in range(win.table.rowCount())]
+        statuses = lambda: [win.table.item(r, 3).text() for r in range(win.table.rowCount())]
+        self.assertEqual(names(), ["王五", "李四", "张三", "赵六", "周九", "钱七"])
+        self.assertEqual(statuses(), ["已结束", "已结束", "已结束", "答题中", "答题中", "等待开始"])
+        self.assertEqual([r.name for r in win._grade_records()], names())
+
+        # 切换到“按成绩显示”：已结束按分数从高到低（李四 25、张三 15、王五 5），
+        # 正在测试（答题中）及其他状态仍排在下方，相同状态排在一起
+        def choose_score():
+            win.display_order_score_radio.setChecked(True)
+            win.display_order_save_btn.click()
+
+        QTimer.singleShot(0, choose_score)
+        win.btn_display_order.click()
+        self.assertEqual(win.cfg["display_order"], "score")
+        self.assertEqual(names(), ["李四", "张三", "王五", "赵六", "周九", "钱七"])
+        self.assertEqual(statuses(), ["已结束", "已结束", "已结束", "答题中", "答题中", "等待开始"])
+        self.assertEqual([r.name for r in win._grade_records()], names())
+
+        # 交卷一人后：余额/分数排序立即更新，新交卷者排到已完成组；再切回按提交时间
+        self.assertEqual(
+            svc.handle("c_zhao", "10.0.0.4", {"type": "submit", "answers": answers_right(total)}, now=400)[0][1]["score"],
+            total * 5,
+        )
+        win.refresh_table()
+        self.assertEqual(names(), ["李四", "赵六", "张三", "王五", "周九", "钱七"])
+        self.assertEqual(statuses(), ["已结束", "已结束", "已结束", "已结束", "答题中", "等待开始"])
+
+        def choose_submit_time():
+            win.display_order_submit_radio.setChecked(True)
+            win.display_order_save_btn.click()
+
+        QTimer.singleShot(0, choose_submit_time)
+        win.btn_display_order.click()
+        self.assertEqual(win.cfg["display_order"], "submit_time")
+        self.assertEqual(names(), ["王五", "李四", "张三", "赵六", "周九", "钱七"])
 
     # ---- 题目解析开关：勾选后写入配置并同步到服务 ----
     def test_explain_toggle_syncs_config_and_service(self):

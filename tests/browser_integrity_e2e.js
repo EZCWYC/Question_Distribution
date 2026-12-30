@@ -162,6 +162,8 @@ const RECORDER = `(() => {
       overlayDisplay: getComputedStyle(overlay).display,
       examTitle: document.getElementById('examTitle').textContent,
       examDetail: document.getElementById('examDetail').textContent,
+      examRetestHintText: document.getElementById('examRetestHint').textContent,
+      examRetestHintDisplay: getComputedStyle(document.getElementById('examRetestHint')).display,
       overlayText: overlay.textContent,
       connText: document.getElementById('connText').textContent,
       connClass: document.getElementById('connStatus').className,
@@ -214,6 +216,9 @@ const RECORDER = `(() => {
   if (/online/.test(phase1.connClass)) throw new Error("被拒后连接状态不应为 online: " + phase1.connClass);
   if (!phase1.startDisabled || !phase1.nextDisabled) throw new Error("被拒后作答按钮应全部禁用: " + JSON.stringify(phase1));
   if (!phase1.overlayText.includes("请重新向老师获取原始的客户端 HTML 文件")) throw new Error("提示层缺少重新获取原始文件的说明");
+  if (phase1.examRetestHintText !== "" || phase1.examRetestHintDisplay !== "none") {
+    throw new Error("篡改提示层不应显示剩余测试次数/重新测试提示: " + JSON.stringify(phase1));
+  }
   log("客户端弹出篡改提示并禁用作答入口  ok");
 
   // ---------- 阶段 1b：该 IP 本轮已被封禁，重新连接直接显示封禁提示 ----------
@@ -235,6 +240,8 @@ const RECORDER = `(() => {
       overlayDisplay: getComputedStyle(overlay).display,
       examTitle: document.getElementById('examTitle').textContent,
       examDetail: document.getElementById('examDetail').textContent,
+      examRetestHintText: document.getElementById('examRetestHint').textContent,
+      examRetestHintDisplay: getComputedStyle(document.getElementById('examRetestHint')).display,
       connText: document.getElementById('connText').textContent,
       connClass: document.getElementById('connStatus').className,
       startDisabled: document.getElementById('startBtn').disabled,
@@ -263,6 +270,9 @@ const RECORDER = `(() => {
   if (phase1b.connText !== BANNED_MESSAGE) throw new Error("连接状态应显示封禁提示: " + phase1b.connText);
   if (/online/.test(phase1b.connClass)) throw new Error("封禁后连接状态不应为 online: " + phase1b.connClass);
   if (!phase1b.startDisabled || !phase1b.nextDisabled) throw new Error("封禁后作答按钮应全部禁用: " + JSON.stringify(phase1b));
+  if (phase1b.examRetestHintText !== "" || phase1b.examRetestHintDisplay !== "none") {
+    throw new Error("封禁提示层不应显示剩余测试次数/重新测试提示: " + JSON.stringify(phase1b));
+  }
   log("封禁重连：显示“此ip因篡改客户端被封禁 / 请联系老师”，按钮禁用且不再重连  ok");
 
   // ---------- 阶段 2：老师关闭“是否开启客户端完整性校验”并开始考试后，同一篡改页面可正常握手作答 ----------

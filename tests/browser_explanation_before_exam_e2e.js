@@ -188,6 +188,7 @@ function assertAllHidden(state, label) {
   await waitFor(cdp, "document.getElementById('explainOverlay').classList.contains('show')", 10000, "解析覆盖层显示");
   const firstIds = await cdp.eval("[...document.querySelectorAll('#explainList .explain-item')].map(el => el.querySelector('.explain-stem').textContent)");
   if (firstIds.length !== expectTotal) throw new Error("解析题数异常: " + JSON.stringify(firstIds));
+  const firstDetails = await cdp.eval("[...document.querySelectorAll('#explainList .explain-item')].map(el => el.innerText)");
   await cdp.eval("document.getElementById('explainCloseBtn').click()");
   await waitFor(cdp, "!document.getElementById('explainOverlay').classList.contains('show')", 5000, "解析层关闭");
   log("结束本轮后：可查看完整解析（共 " + firstIds.length + " 题）  ok");
@@ -205,7 +206,15 @@ function assertAllHidden(state, label) {
   if (JSON.stringify(secondIds) !== JSON.stringify(firstIds)) {
     throw new Error("刷新后解析题序与本轮不一致: " + JSON.stringify([firstIds, secondIds]));
   }
-  log("刷新（重连）后：解析入口仍可用，题序与本轮结束前一致  ok");
+  const secondRows = await cdp.eval(`[...document.querySelectorAll('#explainList .explain-item')].map(el => ({
+    ok: el.classList.contains('ok'), text: el.innerText }))`);
+  if (JSON.stringify(secondRows.map((r) => r.text)) !== JSON.stringify(firstDetails)) {
+    throw new Error("刷新（重启客户端）后解析内容（含你的答案）与本轮结束前不一致: " + JSON.stringify([firstDetails, secondRows]));
+  }
+  if (secondRows.some((r) => r.text.includes("（未作答）"))) {
+    throw new Error("刷新（重启客户端）后解析不应显示“（未作答）”: " + JSON.stringify(secondRows));
+  }
+  log("刷新（重启客户端）后：解析入口仍可用，题序一致，你的答案仍为已提交答案  ok");
 
   log("ALL_BEFORE_EXAM_EXPLANATION_CHECKS_PASSED");
   ws.close();

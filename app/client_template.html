@@ -929,6 +929,9 @@
     els.examTitle.textContent = TAMPER_MESSAGE;
     els.examDetail.textContent = "客户端文件与服务端校验的原始内容不一致，无法参加考试。请重新向老师获取原始的客户端 HTML 文件，不要修改其中的任何内容。";
     els.examRetestBtn.classList.add("hide");
+    // 篡改提示层不显示剩余测试次数/重新测试提示（即使此前或之后 renderAttempts 写入过文字也保持隐藏）
+    els.examRetestHint.classList.add("hide");
+    els.examRetestHint.textContent = "";
     els.examExplainBtn.classList.add("hide");
     els.examExplainHint.textContent = "";
     els.examOverlay.classList.add("show");
@@ -946,6 +949,8 @@
     els.examTitle.textContent = BANNED_MESSAGE;
     els.examDetail.textContent = BANNED_DETAIL;
     els.examRetestBtn.classList.add("hide");
+    els.examRetestHint.classList.add("hide");
+    els.examRetestHint.textContent = "";
     els.examExplainBtn.classList.add("hide");
     els.examExplainHint.textContent = "";
     els.examOverlay.classList.add("show");
@@ -1116,9 +1121,15 @@
           els.nameText.textContent = msg.name;
         }
         applyLimits(msg);
-        if (!state.started) {
+        if (!state.started || state.finished) {
+          // 已交卷停留在结果页 / 被停止或超时停留在提示层：收起覆盖层回到欢迎页
+          els.resultOverlay.classList.remove("show");
+          els.examOverlay.classList.remove("show");
           resetToWelcome("老师已开始新一轮考试，可以点击“开始答题”参加了。");
           showNotice(els.welcomeNotice, "老师已开始新一轮考试，可以点击“开始答题”参加了。", "info");
+        } else if (state.connected && state.handshaken) {
+          // 仍在答题中（少见）：不打断作答，只刷新右上角连接状态
+          setConn("online", "已连接服务端");
         }
         break;
 
@@ -1278,6 +1289,11 @@
     els.nextBtn.textContent = "下一题";
     els.nextBtn.className = "btn-primary";
     els.startBtn.disabled = !state.connected || state.waiting;
+    // 回到欢迎页/进入新一轮时连接仍然正常：恢复右上角连接状态，
+    // 避免残留结果页的“测试已结束”或强制结束层的“考试已停止”等旧文字
+    if (state.connected && state.handshaken) {
+      setConn("online", "已连接服务端");
+    }
     showNotice(els.welcomeNotice, message === "考试未开始" ? "考试未开始，请等待老师开始考试后重试。" : message, "");
     renderAttempts();
     renderExplainEntry();
@@ -1483,6 +1499,7 @@
 
   function showResult(msg) {
     state.finished = true;
+    state.started = false;
     state.waiting = false;
     stopTimer();
     state.deadlineAt = null;

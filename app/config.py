@@ -5,6 +5,11 @@ import json
 from pathlib import Path
 from typing import Any
 
+# 客户端列表显示顺序（主界面“显示顺序”按钮设置）
+DISPLAY_ORDER_SUBMIT = "submit_time"   # 按提交时间：测试完成的人在前，最先提交的排最前
+DISPLAY_ORDER_SCORE = "score"          # 按成绩：测试完成的人在前，最高分排最前
+DISPLAY_ORDER_MODES = (DISPLAY_ORDER_SUBMIT, DISPLAY_ORDER_SCORE)
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "lan_ip": "",              # 保存的本机内网 IP，用于生成客户端
     "port": 7891,              # 服务端口，默认 7891，可自定义
@@ -16,6 +21,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "show_explanation_when_attempts_exhausted": False,  # 次数用完后是否允许查看解析
     "client_integrity_check": True,   # 是否开启客户端完整性校验（连接时校验客户端哈希）
     "block_tampered_reconnect": True,  # 检测到篡改后本轮考试禁止该 IP 再次连接
+    "display_order": DISPLAY_ORDER_SUBMIT,  # 客户端列表显示顺序：submit_time（按提交时间）/ score（按成绩）
     "files": [],               # 最近一次扫描 questions 文件夹得到的题目文件（运行时自动生成，无需手填）
     "active_file": "",         # 当前选中的题目文件（仅记住上次选择；文件不存在时自动回退到第一份）
     "initialized": False,      # 是否已完成首次初始化
@@ -71,6 +77,8 @@ def load_config(path: str | Path) -> dict[str, Any]:
     )
     cfg["client_integrity_check"] = bool(raw.get("client_integrity_check", True))
     cfg["block_tampered_reconnect"] = bool(raw.get("block_tampered_reconnect", True))
+    order = raw.get("display_order")
+    cfg["display_order"] = order if order in DISPLAY_ORDER_MODES else DISPLAY_ORDER_SUBMIT
     if isinstance(raw.get("files"), list):
         cfg["files"] = [str(x) for x in raw["files"] if isinstance(x, str) and x.strip()]
     if isinstance(raw.get("active_file"), str):

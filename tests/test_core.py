@@ -108,6 +108,7 @@ class ConfigTests(unittest.TestCase):
         # 客户端完整性校验与篡改后禁连：默认都开启
         self.assertIs(DEFAULT_CONFIG["client_integrity_check"], True)
         self.assertIs(DEFAULT_CONFIG["block_tampered_reconnect"], True)
+        self.assertEqual(DEFAULT_CONFIG["display_order"], "submit_time")
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "config.json"
             self.assertEqual(load_config(p)["max_attempts_per_ip"], 0)
@@ -115,6 +116,7 @@ class ConfigTests(unittest.TestCase):
             fresh = load_config(p)
             self.assertIs(fresh["client_integrity_check"], True)
             self.assertIs(fresh["block_tampered_reconnect"], True)
+            self.assertEqual(fresh["display_order"], "submit_time")
             # 旧配置缺少新键：默认不限
             p.write_text(json.dumps({"port": 9000, "points_per_question": 2}), encoding="utf-8")
             old = load_config(p)
@@ -122,11 +124,18 @@ class ConfigTests(unittest.TestCase):
             # 旧配置缺少新键：完整性校验与禁连回退为开启
             self.assertIs(old["client_integrity_check"], True)
             self.assertIs(old["block_tampered_reconnect"], True)
+            self.assertEqual(old["display_order"], "submit_time")
             # 显式关闭后保存并读回 False
             save_config(p, dict(DEFAULT_CONFIG, client_integrity_check=False, block_tampered_reconnect=False))
             off = load_config(p)
             self.assertIs(off["client_integrity_check"], False)
             self.assertIs(off["block_tampered_reconnect"], False)
+            # 显示顺序：合法值保存并读回；非法值回退默认“按提交时间显示”
+            save_config(p, dict(DEFAULT_CONFIG, display_order="score"))
+            self.assertEqual(load_config(p)["display_order"], "score")
+            for bad in ("", "unknown", None, 123, ["score"]):
+                save_config(p, dict(DEFAULT_CONFIG, display_order=bad))
+                self.assertEqual(load_config(p)["display_order"], "submit_time", bad)
             # 合法值保存并读出
             cfg = dict(DEFAULT_CONFIG, max_attempts_per_ip=3, max_exam_minutes=45)
             save_config(p, cfg)
@@ -820,6 +829,51 @@ class ServiceTests(unittest.TestCase):
         svc.stop_exam()
         self.assertTrue(svc.handle("c2", "10.0.0.1", {"type": "get_limits"})[0][1]["explanation_available"])
         self.assertEqual(svc.handle("c2", "10.0.0.1", {"type": "get_explanation"})[0][1]["type"], "explanation")
+
+    def test_explanation_after_submit_then_restart_client_keeps_submitted_answers(self):
+        """答题完成后重启客户端（同 IP 新会话、本地无作答）：查看解析仍显示已提交的“你的答案”，而非未作答。"""
+        from app.client_builder import client_expected_hash
+
+        qs = [dict(SAMPLE[0], explanation="解析1"), dict(SAMPLE[1], explanation="解析2")]
+        good = client_expected_hash()
+        svc = ExamService(expected_client_hash=good)
+        svc.set_limits(max_attempts_per_ip=1, show_explanation=True,
+                       show_explanation_when_attempts_exhausted=True)
+        svc.start_exam(qs, 5)
+        svc.client_connected("c1", "10.0.0.1")
+        self.assertEqual(
+            svc.handle("c1", "10.0.0.1", {"type": "hello", "name": "张三", "client_hash": good})[0][1]["type"],
+            "handshake",
+        )
+        svc.handle("c1", "10.0.0.1", {"type": "set_name", "name": "张三", "new_attempt": True})
+        # 答对第 1 题、答错第 2 题
+        sub = svc.handle("c1", "10.0.0.1", {"type": "submit", "answers": [
+            {"id": 1, "answer": "Microsoft.UI.Xaml"}, {"id": 2, "answer": "<p>"}]})[0][1]
+        self.assertEqual((sub["type"], sub["score"], sub["correct"]), ("result", 5, 1))
+        self.assertEqual(svc.ip_last_answers["10.0.0.1"], {1: "Microsoft.UI.Xaml", 2: "<p>"})
+
+        # 重启客户端：同 IP 新连接，本地 lastAnswers 为空，查看解析只上报 answers: []
+        svc.client_disconnected("c1")
+        svc.client_connected("c2", "10.0.0.1")
+        hs = svc.handle("c2", "10.0.0.1", {"type": "hello", "name": "张三", "client_hash": good})[0][1]
+        self.assertTrue(hs["explanation_available"])
+        res = svc.handle("c2", "10.0.0.1", {"type": "get_explanation", "answers": []})[0][1]
+        self.assertEqual(res["type"], "explanation")
+        first, second = res["items"]
+        self.assertEqual((first["your_answer"], first["correct"]), ("Microsoft.UI.Xaml", True))
+        self.assertEqual((second["your_answer"], second["correct"]), ("<p>", False))
+        # 重启后的客户端即使上报空答案或伪造答案，仍以服务端保存的已提交答案为准
+        spoof = svc.handle("c2", "10.0.0.1", {"type": "get_explanation", "answers": [
+            {"id": 1, "answer": "x"}, {"id": 2, "answer": "<a>"}]})[0][1]
+        self.assertEqual(
+            [(it["your_answer"], it["correct"]) for it in spoof["items"]],
+            [("Microsoft.UI.Xaml", True), ("<p>", False)],
+        )
+        # 重置本轮（切换题库/重启监听）与老师开始新一轮都会清空保存的答案
+        svc.reset_exam_round()
+        self.assertEqual(svc.ip_last_answers, {})
+        svc.start_exam(qs, 5)
+        self.assertEqual(svc.ip_last_answers, {})
 
 
 class ExplanationBeforeExamTests(unittest.TestCase):

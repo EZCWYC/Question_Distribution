@@ -154,6 +154,8 @@ class ClientTemplateScriptTests(unittest.TestCase):
             'setConn("offline", BANNED_MESSAGE);',
             'if (state.integrityRejected) return; // 已被判定篡改/封禁：不再重连',
             'els.examRetestBtn.classList.add("hide");',
+            'els.examRetestHint.classList.add("hide");',
+            'els.examRetestHint.textContent = "";',
             'ws.send(JSON.stringify({ type: "get_name" }));',
             'case "name_known":',
             'case "name_required":',
@@ -543,6 +545,56 @@ class ServerHashVerificationTests(unittest.TestCase):
             {"type": "name_known", "name": "坏人"},
         )
 
+    def test_tampered_session_receives_no_broadcast_or_limits_data(self):
+        """服务端侧过滤：篡改/封禁会话不接收任何通知或限制载荷（不下发剩余次数等无用数据）。"""
+        svc = ExamService(expected_client_hash=self.expected)
+        qs = [{"id": 1, "question": "q", "options": ["a", "b"], "answer": "a", "explanation": ""}]
+        svc.start_exam(qs, 5)
+        svc.client_connected("good", "10.0.0.6")
+        self.assertEqual(
+            svc.handle("good", "10.0.0.6", {"type": "hello", "name": "张三", "client_hash": self.expected})[0][1]["type"],
+            "handshake",
+        )
+        svc.client_connected("evil", "10.0.0.5")
+        bad = svc.handle("evil", "10.0.0.5", {"type": "hello", "name": "坏人", "client_hash": "bad"})[0][1]
+        self.assertEqual(bad, {"type": "error", "message": CLIENT_TAMPERED, "code": "client_tampered"})
+        # 被封禁 IP 的重新连接（get_name 探测被拒）：也只收到最小封禁错误
+        svc.client_connected("banned", "10.0.0.5")
+        banned = svc.handle("banned", "10.0.0.5", {"type": "get_name"})[0][1]
+        self.assertEqual(banned["code"], "ip_tamper_banned")
+        self.assertEqual(set(banned), {"type", "message", "detail", "code"})
+        self.assertTrue(svc.sessions["banned"].tampered)
+
+        # 停止考试：只通知正常会话（带限制字段）；篡改/封禁会话不进入发送列表
+        stopped = svc.stop_exam()
+        self.assertEqual([(cid, p["type"]) for cid, p in stopped], [("good", "exam_stopped")])
+        self.assertIn("remaining_attempts", stopped[0][1])
+        # 开始新一轮：同样只通知正常会话
+        svc.start_exam(qs, 5)
+        started = svc.exam_started_notifications()
+        self.assertEqual([(cid, p["type"]) for cid, p in started], [("good", "exam_started")])
+        self.assertIn("remaining_attempts", started[0][1])
+
+        # 篡改会话任何业务/限制请求都只返回最小拒绝错误（无剩余次数、无 last_score 等）
+        for msg in ({"type": "get_limits"}, {"type": "get_explanation"}, {"type": "get_question", "index": 1}):
+            out = svc.handle("evil", "10.0.0.5", msg)[0][1]
+            self.assertEqual(out, {"type": "error", "message": CLIENT_TAMPERED, "code": "client_tampered"})
+            self.assertNotIn("remaining_attempts", out)
+            self.assertNotIn("last_score", out)
+        # 即使老师之后关闭完整性校验：已判定篡改的旧会话仍被拒绝、不接收任何数据
+        svc.set_limits(verify_integrity=False)
+        self.assertFalse(svc.should_push(svc.sessions["evil"]))
+        self.assertFalse(svc.should_push(svc.sessions["banned"]))
+        self.assertTrue(svc.should_push(svc.sessions["good"]))
+        self.assertEqual(
+            svc.handle("evil", "10.0.0.5", {"type": "get_limits"})[0][1],
+            {"type": "error", "message": CLIENT_TAMPERED, "code": "client_tampered"},
+        )
+        self.assertEqual(
+            svc.handle("evil", "10.0.0.5", {"type": "hello", "client_hash": self.expected})[0][1],
+            {"type": "error", "message": CLIENT_TAMPERED, "code": "client_tampered"},
+        )
+
     def test_tampered_ip_is_blocked_for_rest_of_round_even_with_correct_hash(self):
         self.assertTrue(self.svc.state.verify_integrity)
         self.assertTrue(self.svc.state.block_tampered_reconnect)
@@ -879,6 +931,31 @@ class RealWebSocketIntegrityTests(unittest.TestCase):
         self.assertEqual(row, ["王五", "10.0.0.8", "—", "已连接", "—"])
         self.assertEqual(self.win._grade_records()[0].name, "王五")
 
+    def test_push_limits_to_clients_skips_tampered_sessions(self):
+        """服务端“限制/解析状态”主动推送同样跳过篡改会话，不发送剩余次数等载荷。"""
+        svc = self.win.service
+        good = client_expected_hash()
+        svc.client_connected("good", "10.0.0.8")
+        self.assertEqual(
+            svc.handle("good", "10.0.0.8", {"type": "hello", "name": "张三", "client_hash": good})[0][1]["type"],
+            "handshake",
+        )
+        svc.client_connected("evil", "10.0.0.7")
+        self.assertEqual(
+            svc.handle("evil", "10.0.0.7", {"type": "hello", "name": "坏人", "client_hash": "bad"})[0][1]["code"],
+            "client_tampered",
+        )
+        sent: list[tuple[str, dict]] = []
+        original = self.win.bridge.send_json
+        self.win.bridge.send_json = lambda cid, payload: sent.append((cid, payload)) or True
+        try:
+            self.win._push_limits_to_clients()
+        finally:
+            self.win.bridge.send_json = original
+        self.assertEqual([cid for cid, _ in sent], ["good"])
+        self.assertIn("remaining_attempts", sent[0][1])
+        self.assertNotIn("evil", [cid for cid, _ in sent])
+
     def test_restarted_client_probe_returns_saved_name_without_new_prompt(self):
         """同一 IP 重启客户端：新连接先 get_name 得到 name_known，直接沿用姓名，无需再次输入。"""
         def first_client():
@@ -1028,12 +1105,19 @@ class RealWebSocketIntegrityTests(unittest.TestCase):
         self.assertFalse(s.tampered)
         self.assertFalse(s.verified)
         self.assertTrue(s.attempt_counted)
-        self.assertEqual(self.win._grade_records()[0].integrity, "未校验")
-        # 正常客户端通过校验 → 导出为“校验通过”
+        # 未开启客户端校验：即使会话哈希正确，导出也统一显示“未开启校验”
+        self.assertEqual(self.win._grade_records()[0].integrity, "未开启校验")
+        # 正常客户端通过校验（但校验开关仍关闭）→ 导出仍为“未开启校验”
         self.win.service.client_connected("v", "10.9.9.9")
         self.win.service.handle("v", "10.9.9.9", {"type": "hello", "name": "李四", "client_hash": client_expected_hash()})
         texts = {r.ip: r.integrity for r in self.win._grade_records()}
-        self.assertEqual((texts.get("10.9.9.9"), texts.get("127.0.0.1")), ("校验通过", "未校验"))
+        self.assertEqual((texts.get("10.9.9.9"), texts.get("127.0.0.1")), ("未开启校验", "未开启校验"))
+        # 真正导出的成绩表“客户端完整性校验”列也显示“未开启校验”
+        from app.grades import read_back_rows, write_grades_xlsx
+        out = Path(self.tmp.name) / "integrity_off.xlsx"
+        write_grades_xlsx(out, self.win._grade_records())
+        rows = read_back_rows(out)
+        self.assertEqual({r[-1] for r in rows}, {"未开启校验"})
 
     def test_correct_hash_client_export_is_verified(self):
         def client():
