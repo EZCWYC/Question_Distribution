@@ -93,6 +93,9 @@ async function waitFor(cdp, expr, timeoutMs, label) {
   await waitFor(cdp, "document.readyState === 'complete' && !!document.getElementById('startBtn')", 15000, "页面加载");
   await waitFor(cdp, "document.getElementById('connStatus').classList.contains('online')", 15000, "连接服务端");
   await waitFor(cdp, "!!document.getElementById('startBtn') && !document.getElementById('startBtn').disabled", 10000, "开始按钮可点");
+  if (dialogs.filter((d) => d.type === "prompt").length !== 1) {
+    throw new Error("首次打开（该 IP 尚无姓名记录）应询问一次姓名: " + JSON.stringify(dialogs));
+  }
 
   // 首次打开、尚未测试：不应显示上一轮得分
   const before = await cdp.eval(`JSON.stringify({ hidden: document.getElementById('lastScoreText').hidden, text: document.getElementById('lastScoreText').textContent })`);
@@ -123,6 +126,9 @@ async function waitFor(cdp, expr, timeoutMs, label) {
   await waitFor(cdp, "document.readyState === 'complete' && !!document.getElementById('startBtn')", 15000, "重新打开后页面加载");
   await waitFor(cdp, "document.getElementById('connStatus').classList.contains('online')", 15000, "重新打开后连接服务端");
   await waitFor(cdp, "!document.getElementById('lastScoreText').hidden", 10000, "重新打开后显示上一轮得分");
+  if (dialogs.filter((d) => d.type === "prompt").length !== 1) {
+    throw new Error("同一 IP 重新打开客户端不应再次询问姓名: " + JSON.stringify(dialogs));
+  }
   const welcome = JSON.parse(await cdp.eval(`JSON.stringify({
     lastHidden: document.getElementById('lastScoreText').hidden,
     lastText: document.getElementById('lastScoreText').textContent,
@@ -160,6 +166,9 @@ async function waitFor(cdp, expr, timeoutMs, label) {
     await waitFor(cdp, "document.readyState === 'complete' && !!document.getElementById('startBtn')", 15000, "结束考试后重新打开页面加载");
     await waitFor(cdp, "document.getElementById('connStatus').classList.contains('online')", 15000, "结束考试后重新打开连接服务端");
     await waitFor(cdp, "!document.getElementById('lastScoreText').hidden", 10000, "结束考试后重新打开仍显示上一轮得分");
+    if (dialogs.filter((d) => d.type === "prompt").length !== 1) {
+      throw new Error("老师停止考试后同一 IP 重新打开客户端不应再次询问姓名: " + JSON.stringify(dialogs));
+    }
     const afterStop = JSON.parse(await cdp.eval(`JSON.stringify({
       lastHidden: document.getElementById('lastScoreText').hidden,
       lastText: document.getElementById('lastScoreText').textContent,

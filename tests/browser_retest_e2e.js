@@ -107,21 +107,21 @@ async function answerAll(cdp, total) {
   await sleep(300);
 
   await waitFor(cdp, "document.readyState === 'complete' && !!document.getElementById('startBtn')", 15000, "页面加载");
-  // 姓名输入框在连接之前弹出；输入完姓名后才上报姓名+哈希并连接
+  // 打开页面先探测该 IP 是否有已保存姓名（没有则弹出姓名输入框）；输入完姓名后才上报姓名+哈希并握手
   const deadline1 = Date.now() + 5000;
   while (!dialogs.some((d) => d.type === "prompt" && d.message === "你的名字是？")) {
-    if (Date.now() > deadline1) throw new Error("打开页面没有立刻弹出姓名输入框");
+    if (Date.now() > deadline1) throw new Error("打开页面探测后没有弹出姓名输入框");
     await sleep(80);
   }
   await waitFor(cdp, "document.getElementById('connStatus').classList.contains('online')", 15000, "连接服务端");
   if (dialogs.some((d) => d.type === "alert")) throw new Error("不应再弹出连接成功提示");
-  log("连接前姓名输入框 ok");
+  log("首次打开姓名输入框 ok");
 
   // 通知 Python 在服务端点击“开始考试”
   const startedRes = await fetch(startCallback, { method: "POST" });
   if (!startedRes.ok) throw new Error("通知服务端开始考试失败: " + startedRes.status);
 
-  // 第一次开始：姓名已在连接前询问，这里不再询问
+  // 第一次开始：姓名已在探测后询问并上报，这里不再询问
   const welcomeAttempts = await cdp.eval("document.getElementById('attemptsText').textContent");
   if (!welcomeAttempts.includes("剩余可测试次数：2")) throw new Error("欢迎页剩余次数异常: " + welcomeAttempts);
   log("欢迎页剩余次数：" + welcomeAttempts.trim() + "  ok");

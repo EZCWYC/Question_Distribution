@@ -152,8 +152,13 @@ class ClientTemplateScriptTests(unittest.TestCase):
             'els.examTitle.textContent = BANNED_MESSAGE;',
             'els.examDetail.textContent = BANNED_DETAIL;',
             'setConn("offline", BANNED_MESSAGE);',
-            'if (state.integrityRejected) return; // 已被判定篡改：不再重连',
+            'if (state.integrityRejected) return; // 已被判定篡改/封禁：不再重连',
             'els.examRetestBtn.classList.add("hide");',
+            'ws.send(JSON.stringify({ type: "get_name" }));',
+            'case "name_known":',
+            'case "name_required":',
+            'function sendHello(ws)',
+            'var entered = askName();',
         ):
             self.assertIn(needle, self.html, needle)
         # 计算自身哈希发生在建立连接之前；读取自身源码发生在 DOMContentLoaded（整个文档解析完成、脚本尚未改动 DOM）
@@ -162,20 +167,26 @@ class ClientTemplateScriptTests(unittest.TestCase):
         self.assertIn("if (!CLIENT_SOURCE_FOR_HASH) CLIENT_SOURCE_FOR_HASH = canonicalClientSource();", script)
         self.assertIn('if (document.readyState === "loading") {\n    document.addEventListener("DOMContentLoaded", bootstrap);', script)
         self.assertLess(script.index("CLIENT_SOURCE_FOR_HASH = canonicalClientSource();\n    connect();"), script.index("// ---------- 启动 ----------") + 200)
-        self.assertLess(script.index("computeClientHash().then(function (hash)"), script.index("openSocket(hash);"))
-        # 需求：先让考生输入完姓名，才计算并上报姓名+哈希（校验/连接都在输入姓名之后）
-        connect_body = script[script.index("function connect() {"):script.index("function openSocket(hash) {")]
+        self.assertLess(script.index("computeClientHash().then(function (hash)"), script.index("openSocket(hash, false);"))
+        # 打开页面先连接并发送 get_name 探测该 IP 本轮是否已有姓名：没有记录才弹姓名输入框，
+        # 输入完成前不上报姓名与哈希；有记录（同一 IP 重启客户端）直接沿用、不弹输入框。
+        self.assertIn('ws.send(JSON.stringify({ type: "get_name" }));', script)
+        connect_body = script[script.index("function connect() {"):script.index("function sendHello(ws) {")]
         self.assertNotIn("everHandshaken", script)
-        self.assertLess(
-            connect_body.index("var entered = askName();"),
-            connect_body.index("computeClientHash().then(function (hash)"),
-        )
-        self.assertIn("if (entered === null) {", connect_body)
-        # 取消输入姓名时不计算哈希、不建立连接
-        cancel_block = connect_body[connect_body.index("if (entered === null) {"):connect_body.index("state.name = entered;")]
-        self.assertIn("return;", cancel_block)
+        self.assertIn('openSocket("", true);', connect_body)   # 未知姓名：先探测，不直接弹输入框、不上报哈希
+        self.assertNotIn("askName()", connect_body)
+        # 服务端记得该 IP 的姓名：直接沿用，不弹姓名输入框
+        known_body = script[script.index('case "name_known":'):script.index('case "name_required":')]
+        self.assertNotIn("askName()", known_body)
+        self.assertIn("sendHello(state.ws);", known_body)
+        # 服务端没有记录：先弹姓名输入框，考生输入完成后才计算哈希并上报 hello
+        required_body = script[script.index('case "name_required":'):script.index('case "handshake":')]
+        self.assertLess(required_body.index("var entered = askName();"), required_body.index("sendHello(state.ws);"))
+        self.assertIn("if (entered === null) {", required_body)
+        cancel_block = required_body[required_body.index("if (entered === null) {"):required_body.index("state.name = entered;")]
+        self.assertIn("probeWs.close();", cancel_block)
         self.assertNotIn("computeClientHash", cancel_block)
-        self.assertNotIn("openSocket", cancel_block)
+        self.assertNotIn("sendHello", cancel_block)
         # 握手成功分支不再弹姓名输入框
         handshake_body = script[script.index('case "handshake":'):script.index('case "question_count":')]
         self.assertNotIn("askName()", handshake_body)
@@ -290,6 +301,7 @@ class ServerHashVerificationTests(unittest.TestCase):
         self.svc.handle("c1", "10.0.0.5", {"type": "hello", "client_hash": "bad"})
         for msg in (
             {"type": "hello", "client_hash": self.expected},   # 被拒后补发正确哈希也不行
+            {"type": "get_name"},
             {"type": "get_count"},
             {"type": "get_question", "index": 1},
             {"type": "set_name", "name": "张三"},
@@ -469,6 +481,68 @@ class ServerHashVerificationTests(unittest.TestCase):
         # 这次没带姓名：保留继承的姓名
         self.assertEqual(self.svc.sessions["c2"].name, "张三")
 
+    def test_get_name_unknown_ip_requires_input_without_sending_name_or_hash(self):
+        out = self.svc.handle("c1", "10.0.0.9", {"type": "get_name"})
+        self.assertEqual(out, [("c1", {"type": "name_required", "name": ""})])
+        s = self.svc.sessions["c1"]
+        self.assertFalse(s.tampered)
+        self.assertFalse(s.verified)
+        self.assertEqual(s.name, "")
+        self.assertEqual(self.svc.ip_attempts, {})
+        self.assertEqual(self.svc.ip_names, {})
+
+    def test_get_name_returns_saved_name_so_restarted_client_skips_prompt(self):
+        # 第一次：考生输入姓名并随 hello 上报
+        hs = self.svc.handle("c1", "10.0.0.5", {"type": "hello", "name": "张三", "client_hash": self.expected})[0][1]
+        self.assertEqual(hs["type"], "handshake")
+        self.assertEqual(self.svc.ip_names["10.0.0.5"], "张三")
+        # 同一 IP 重启客户端（新连接）：先探测得到 name_known，直接沿用，无需再次输入
+        self.svc.client_connected("c2", "10.0.0.5")
+        self.assertEqual(
+            self.svc.handle("c2", "10.0.0.5", {"type": "get_name"})[0][1],
+            {"type": "name_known", "name": "张三"},
+        )
+        self.assertEqual(self.svc.sessions["c2"].name, "张三")
+        hs2 = self.svc.handle("c2", "10.0.0.5", {"type": "hello", "name": "张三", "client_hash": self.expected})[0][1]
+        self.assertEqual((hs2["type"], hs2["name"]), ("handshake", "张三"))
+        # 老师开始新一轮会清空姓名记录：再次打开客户端需要重新输入
+        self.svc.start_exam([{"id": 1, "question": "q", "options": ["a", "b"], "answer": "a"}], 5)
+        self.svc.client_connected("c3", "10.0.0.5")
+        self.assertEqual(
+            self.svc.handle("c3", "10.0.0.5", {"type": "get_name"})[0][1],
+            {"type": "name_required", "name": ""},
+        )
+        # 其它 IP 不受影响
+        self.svc.client_connected("other", "10.0.0.6")
+        self.assertEqual(
+            self.svc.handle("other", "10.0.0.6", {"type": "get_name"})[0][1],
+            {"type": "name_required", "name": ""},
+        )
+
+    def test_get_name_from_blocked_ip_returns_banned_error(self):
+        self.svc.handle("evil", "10.0.0.5", {"type": "hello", "name": "坏人", "client_hash": "bad"})
+        self.assertIn("10.0.0.5", self.svc.ip_tamper_blocked)
+        self.svc.client_connected("again", "10.0.0.5")
+        out = self.svc.handle("again", "10.0.0.5", {"type": "get_name"})
+        self.assertEqual(
+            out,
+            [("again", {
+                "type": "error",
+                "message": IP_TAMPER_BANNED,
+                "detail": IP_TAMPER_BANNED_DETAIL,
+                "code": IP_TAMPER_BANNED_CODE,
+            })],
+        )
+        self.assertTrue(self.svc.sessions["again"].tampered)
+        self.assertFalse(self.svc.sessions["again"].attempt_counted)
+        # 关闭完整性校验后，即使该 IP 曾在封锁名单中，探测也不再返回封禁
+        self.svc.set_limits(verify_integrity=False)
+        self.svc.client_connected("again2", "10.0.0.5")
+        self.assertEqual(
+            self.svc.handle("again2", "10.0.0.5", {"type": "get_name"})[0][1],
+            {"type": "name_known", "name": "坏人"},
+        )
+
     def test_tampered_ip_is_blocked_for_rest_of_round_even_with_correct_hash(self):
         self.assertTrue(self.svc.state.verify_integrity)
         self.assertTrue(self.svc.state.block_tampered_reconnect)
@@ -486,6 +560,7 @@ class ServerHashVerificationTests(unittest.TestCase):
             ("good", {"type": "hello", "client_hash": self.expected}),
             ("good2", {"type": "hello", "name": "张三", "client_hash": self.expected}),
             ("good3", {"type": "get_question", "index": 1}),
+            ("good4", {"type": "get_name"}),
         ):
             with self.subTest(msg=msg):
                 self.svc.client_connected(cid, "10.0.0.5")
@@ -804,6 +879,31 @@ class RealWebSocketIntegrityTests(unittest.TestCase):
         self.assertEqual(row, ["王五", "10.0.0.8", "—", "已连接", "—"])
         self.assertEqual(self.win._grade_records()[0].name, "王五")
 
+    def test_restarted_client_probe_returns_saved_name_without_new_prompt(self):
+        """同一 IP 重启客户端：新连接先 get_name 得到 name_known，直接沿用姓名，无需再次输入。"""
+        def first_client():
+            with connect(f"ws://127.0.0.1:{self.port}", open_timeout=5) as ws:
+                ws.send(json.dumps({"type": "get_name"}))
+                assert json.loads(ws.recv(timeout=5)) == {"type": "name_required", "name": ""}
+                ws.send(json.dumps({"type": "hello", "name": "张三", "client_hash": client_expected_hash()}))
+                hs = json.loads(ws.recv(timeout=5))
+                assert hs["type"] == "handshake" and hs["name"] == "张三", hs
+
+        def restarted_client():
+            with connect(f"ws://127.0.0.1:{self.port}", open_timeout=5) as ws:
+                ws.send(json.dumps({"type": "get_name"}))
+                msg = json.loads(ws.recv(timeout=5))
+                assert msg == {"type": "name_known", "name": "张三"}, msg
+                # 客户端沿用服务端返回的姓名，直接上报 hello（无需再弹输入框）
+                ws.send(json.dumps({"type": "hello", "name": msg["name"], "client_hash": client_expected_hash()}))
+                hs = json.loads(ws.recv(timeout=5))
+                assert hs["type"] == "handshake" and hs["name"] == "张三", hs
+
+        self._run_worker(first_client)
+        self._run_worker(restarted_client)
+        self.assertEqual(self.win.service.ip_names.get("127.0.0.1"), "张三")
+        self.assertEqual(self.win._grade_records()[0].name, "张三")
+
     def test_tampered_client_first_does_not_use_the_only_attempt_of_ip(self):
         """回归：先把 同一 IP 最多测试次数 设为 1，篡改客户端连接被拒后，原版客户端仍可握手并开始测试。"""
         self.win.max_attempts_spin.setValue(1)   # 立即保存并同步到服务；setUp 中已点击开始考试
@@ -887,6 +987,7 @@ class RealWebSocketIntegrityTests(unittest.TestCase):
                 {"type": "hello", "client_hash": client_expected_hash()},
                 {"type": "hello", "name": "张三", "client_hash": client_expected_hash()},
                 {"type": "get_question", "index": 1},
+                {"type": "get_name"},
             ):
                 with connect(f"ws://127.0.0.1:{self.port}", open_timeout=5) as good:
                     good.send(json.dumps(payload))

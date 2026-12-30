@@ -3,12 +3,13 @@
  * 用法：node browser_integrity_e2e.js <CDP端口> <篡改后的客户端HTML file://URL> <姓名> <关闭校验并开始考试的URL>
  * 前置：tests/test_browser_e2e.py 启动 Qt 服务端（默认开启完整性校验与“篡改单轮禁止再次连接”）、
  *       以远程调试启动 Edge。脚本分两段：
- *   1) 校验开启：打开篡改后的 HTML → 先弹姓名输入框（弹出期间尚未创建 WebSocket/发送任何数据）→
- *      接受姓名后才上报 hello（同时带姓名与 64 位哈希）→ 收到“检测到客户端篡改，拒绝连接”并被服务端断开 →
- *      页面显示篡改提示层、按钮禁用、不再重连；
- *   1b) 该 IP 本轮已被封禁时重新打开页面（重新连接）→ 收到封禁错误并被断开 →
+ *   1) 校验开启：打开篡改后的 HTML → 先连接并只发送 get_name 探测姓名（不含姓名/哈希）→ 服务端无记录返回 name_required →
+ *      弹出姓名输入框（弹出期间不上报姓名与哈希）→ 接受姓名后才上报 hello（同时带姓名与 64 位哈希）→
+ *      收到“检测到客户端篡改，拒绝连接”并被服务端断开 → 页面显示篡改提示层、按钮禁用、不再重连；
+ *   1b) 该 IP 本轮已被封禁时重新打开页面（重新连接）→ 只发送 get_name 即收到封禁错误并被断开（不弹姓名输入框）→
  *      页面显示标题“此ip因篡改客户端被封禁”、副标题“请联系老师”、按钮禁用、不再重连；
- *   2) 服务端关闭“是否开启客户端完整性校验”并开始考试后重新打开同一篡改页面 → 正常握手并可进入答题。
+ *   2) 服务端关闭“是否开启客户端完整性校验”并开始新一轮（清空姓名记录）后重新打开同一篡改页面 →
+ *      弹出姓名输入框，输入后正常握手并可进入答题。
  */
 "use strict";
 
@@ -146,11 +147,17 @@ const RECORDER = `(() => {
 
   const phase1 = await cdp.eval(`(() => {
     const ev = window.__events || [];
-    const hello = ev.find(e => e.what === 'ws-send');
+    const sends = ev.filter(e => e.what === 'ws-send');
+    const hello = sends.find(e => e.data.includes('"hello"'));
+    const probe = sends.find(e => e.data.includes('"get_name"'));
     const overlay = document.getElementById('examOverlay');
     return {
       events: ev,
+      sends: sends.map(e => e.data),
       hello: hello ? hello.data : '',
+      helloEvent: hello || null,
+      probe: probe ? probe.data : '',
+      probeEvent: probe || null,
       overlayShown: overlay.classList.contains('show'),
       overlayDisplay: getComputedStyle(overlay).display,
       examTitle: document.getElementById('examTitle').textContent,
@@ -171,13 +178,21 @@ const RECORDER = `(() => {
   }
   if (dialogs[0].promptText !== studentName) throw new Error("姓名输入框未记录自动输入: " + JSON.stringify(dialogs));
   const firstWs = phase1.events.find((e) => e.what === "ws-created");
-  if (!firstWs) throw new Error("输入姓名后应创建 WebSocket: " + JSON.stringify(phase1.events));
-  // 姓名输入框弹出期间（接受之前）没有任何 WebSocket 创建或消息发送
-  if (firstWs.t < dialogAcceptedAt) {
-    throw new Error("在姓名输入完成之前就建立了连接: ws=" + firstWs.t + " accepted=" + dialogAcceptedAt);
+  if (!firstWs) throw new Error("打开页面应先连接服务端探测姓名: " + JSON.stringify(phase1.events));
+  if (!phase1.probeEvent) throw new Error("打开页面应先发送 get_name 探测: " + JSON.stringify(phase1.events));
+  // 探测只含 {type:"get_name"}，不含姓名与哈希；输入姓名之前不上报姓名/哈希
+  if (phase1.probeEvent.data !== JSON.stringify({ type: "get_name" })) {
+    throw new Error("姓名探测消息不应包含姓名或哈希: " + phase1.probeEvent.data);
   }
-  if (dialogOpenedAt > firstWs.t) throw new Error("时间线异常：输入框应在连接之前弹出");
-  log("先弹出姓名输入框，输入完成前不连接、不上报任何数据  ok");
+  if (phase1.probeEvent.t >= dialogOpenedAt) throw new Error("时间线异常：get_name 应答后才应弹出输入框");
+  if (!phase1.helloEvent) throw new Error("输入姓名后应上报 hello: " + JSON.stringify(phase1.events));
+  if (phase1.helloEvent.t < dialogAcceptedAt) {
+    throw new Error("在姓名输入完成之前就上报了 hello: hello=" + phase1.helloEvent.t + " accepted=" + dialogAcceptedAt);
+  }
+  if (phase1.events.some((e) => e.what === "ws-send" && e.t < dialogAcceptedAt && e.data.includes('"hello"'))) {
+    throw new Error("输入完成前不应发送 hello: " + JSON.stringify(phase1.events));
+  }
+  log("先发送 get_name 探测（不含姓名/哈希），弹出输入框期间不上报姓名与哈希  ok");
 
   const helloObj = JSON.parse(phase1.hello || "{}");
   if (phase1.hello === "" || helloObj.type !== "hello") throw new Error("未上报 hello: " + phase1.hello);
@@ -185,7 +200,7 @@ const RECORDER = `(() => {
   if (!/^[0-9a-f]{64}$/.test(helloObj.client_hash || "")) throw new Error("hello 应同时上报 64 位十六进制哈希: " + phase1.hello);
   log("输入姓名后才上报 hello（含姓名 + 客户端哈希）  ok");
 
-  if (phase1.wsCreated !== 1 || phase1.wsSend !== 1 || phase1.wsClose !== 1) {
+  if (phase1.wsCreated !== 1 || phase1.wsSend !== 2 || phase1.wsClose !== 1) {
     throw new Error("被拒断开后不应自动重连: " + JSON.stringify(phase1.events));
   }
   const closeEv = phase1.events.find((e) => e.what === "ws-close");
@@ -209,11 +224,13 @@ const RECORDER = `(() => {
   await sleep(2600); // 若客户端错误地自动重连，这里会出现新的 WebSocket 创建/发送记录
   const phase1b = await cdp.eval(`(() => {
     const ev = window.__events || [];
-    const sent = ev.find(e => e.what === 'ws-send');
+    const sends = ev.filter(e => e.what === 'ws-send');
+    const hello = sends.find(e => e.data.includes('"hello"'));
     const overlay = document.getElementById('examOverlay');
     return {
       events: ev,
-      hello: sent ? sent.data : '',
+      sends: sends.map(e => e.data),
+      hello: hello ? hello.data : '',
       overlayShown: overlay.classList.contains('show'),
       overlayDisplay: getComputedStyle(overlay).display,
       examTitle: document.getElementById('examTitle').textContent,
@@ -227,11 +244,16 @@ const RECORDER = `(() => {
       wsClose: ev.filter(e => e.what === 'ws-close').length,
     };
   })()`);
-  if (dialogs.length !== 2 || dialogs[1].type !== "prompt" || dialogs[1].message !== "你的名字是？") {
-    throw new Error("封禁重连时打开页面应再弹出一次姓名输入框: " + JSON.stringify(dialogs));
+  // 被封禁的 IP：get_name 直接收到封禁错误，不再弹姓名输入框（仍只有阶段 1 的那 1 次 prompt）
+  if (dialogs.length !== 1) {
+    throw new Error("封禁重连不应再弹出姓名输入框: " + JSON.stringify(dialogs));
   }
+  if (phase1b.hello !== "") throw new Error("封禁重连不应上报 hello（姓名/哈希）: " + JSON.stringify(phase1b.events));
   if (phase1b.wsCreated !== 1 || phase1b.wsSend !== 1 || phase1b.wsClose !== 1) {
     throw new Error("封禁重连被拒断开后不应自动重连: " + JSON.stringify(phase1b.events));
+  }
+  if (phase1b.sends[0] !== JSON.stringify({ type: "get_name" })) {
+    throw new Error("封禁重连应只发送 get_name 探测: " + JSON.stringify(phase1b.sends));
   }
   const closeEv2 = phase1b.events.find((e) => e.what === "ws-close");
   if (closeEv2.code !== 1008) throw new Error("封禁重连应以 1008 断开: " + JSON.stringify(closeEv2));
@@ -254,9 +276,13 @@ const RECORDER = `(() => {
   await sleep(400);
   const phase2 = await cdp.eval(`(() => {
     const ev = window.__events || [];
-    const hello = ev.find(e => e.what === 'ws-send');
+    const sends = ev.filter(e => e.what === 'ws-send');
+    const hello = sends.find(e => e.data.includes('"hello"'));
+    const probe = sends.find(e => e.data.includes('"get_name"'));
     return {
+      probe: probe ? probe.data : '',
       hello: hello ? hello.data : '',
+      sends: sends.map(e => e.data),
       events: ev,
       overlayShown: document.getElementById('examOverlay').classList.contains('show'),
       connText: document.getElementById('connText').textContent,
@@ -270,6 +296,9 @@ const RECORDER = `(() => {
   }
   if (phase2.connText !== "已连接服务端") throw new Error("关闭校验后应正常握手: " + phase2.connText + " events=" + JSON.stringify(phase2.events));
   if (phase2.startDisabled) throw new Error("关闭校验并握手后“开始答题”应可用");
+  if (phase2.probe !== JSON.stringify({ type: "get_name" })) {
+    throw new Error("开始新一轮清空姓名后重新打开应先 get_name 探测: " + JSON.stringify(phase2.sends));
+  }
   const hello2 = JSON.parse(phase2.hello || "{}");
   // 篡改页面的哈希与服务端期望值不一致，但校验关闭时依然被放行
   // 篡改文件的哈希与服务端期望的原始模板哈希不同（所以阶段 1 被拒）；同一文件两次加载哈希一致
@@ -281,7 +310,7 @@ const RECORDER = `(() => {
   await waitFor(cdp, "document.getElementById('quiz').classList.contains('show')", 15000, "关闭校验后可进入答题");
   await waitFor(cdp, "document.getElementById('indexText').textContent.startsWith('第 1 / ')", 10000, "显示第 1 题");
   const totalPrompts = dialogs.filter((d) => d.type === "prompt").length;
-  if (totalPrompts !== 3) throw new Error("每次打开页面应各询问一次姓名（共 3 次，开始答题不再重复）: " + JSON.stringify(dialogs));
+  if (totalPrompts !== 2) throw new Error("无姓名记录时各询问一次姓名（共 2 次：阶段 1 与阶段 2；封禁重连与开始答题不再重复）: " + JSON.stringify(dialogs));
   if (dialogs.some((d) => d.type === "alert")) throw new Error("不应弹出连接成功提示: " + JSON.stringify(dialogs));
   const quiz = await cdp.eval(`(() => ({
     options: document.querySelectorAll('#options .option').length,

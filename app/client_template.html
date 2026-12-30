@@ -330,7 +330,7 @@
       <section class="welcome" id="welcome">
         <span class="badge">READY</span>
         <h2>欢迎参加本次信息技术测试</h2>
-        <p>打开页面后请先输入姓名，系统会先校验客户端完整性再连接服务端；点击“开始答题”下发第一道题目。</p>
+        <p>打开页面后系统会确认你的姓名（同一 IP 本轮已填写过会自动沿用），随后上报姓名并校验客户端完整性；点击“开始答题”下发第一道题目。</p>
         <div class="attempts hide" id="attemptsText">本轮剩余可测试次数：不限</div>
         <div class="last-score hide" id="lastScoreText">上一轮得分：<b id="lastScoreNum">0</b> 分</div>
         <button class="explain-btn hide" id="welcomeExplainBtn" type="button">查看解析</button>
@@ -812,28 +812,25 @@
   }
 
   function connect() {
-    if (state.integrityRejected) return; // 已被判定篡改：不再重连
+    if (state.integrityRejected) return; // 已被判定篡改/封禁：不再重连
     if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) return;
     if (state.connecting) return;
-    // 先等考生输入完姓名，才计算并上报姓名与客户端哈希（不连接不发送任何数据）
     if (!state.name && !state.serverName) {
-      var entered = askName();
-      if (entered === null) {
-        setConn("offline", "未输入姓名，尚未连接");
-        showNotice(els.welcomeNotice, "尚未输入姓名，未连接服务端。点击“开始答题”或“查看解析”等操作后会再次询问姓名。", "");
-        return;
-      }
-      state.name = entered;
-      els.nameText.textContent = entered;
+      // 本地还不知道姓名：先连接并只向服务端查询“该 IP 本轮是否已有姓名”（不上报姓名与哈希）。
+      // 服务端记得 → name_known 直接沿用（同一 IP 重启客户端无需重复输入）；
+      // 服务端没有记录 → name_required 时才弹出姓名输入框。
+      setConn("", "正在连接…");
+      openSocket("", true);
+      return;
     }
     state.connecting = true;
     setConn("", "正在校验客户端…");
-    // 输入姓名后：每次（重新）连接前都重新计算自身哈希，并连同姓名一起随 hello 上报，由服务端校验
+    // 本地已知姓名（同一页面内重连）：直接计算自身哈希，并连同姓名一起随 hello 上报
     computeClientHash().then(function (hash) {
       state.connecting = false;
       if (state.integrityRejected) return;
       state.clientHash = hash;
-      openSocket(hash);
+      openSocket(hash, false);
     }, function () {
       state.connecting = false;
       setConn("offline", "客户端校验失败");
@@ -841,7 +838,26 @@
     });
   }
 
-  function openSocket(hash) {
+  // 姓名确定后（服务端已有记录或考生刚输入完）才计算自身哈希，并把姓名与哈希一起随 hello 上报
+  function sendHello(ws) {
+    if (!ws || state.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+    state.connecting = true;
+    setConn("", "正在校验客户端…");
+    computeClientHash().then(function (hash) {
+      state.connecting = false;
+      if (state.integrityRejected) return;
+      if (state.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+      state.clientHash = hash;
+      setConn("", "已连接，等待握手…");
+      ws.send(JSON.stringify({ type: "hello", name: state.name || state.serverName, client_hash: hash }));
+    }, function () {
+      state.connecting = false;
+      setConn("offline", "客户端校验失败");
+      scheduleReconnect();
+    });
+  }
+
+  function openSocket(hash, probe) {
     setConn("", "正在连接…");
     var ws;
     try {
@@ -855,6 +871,12 @@
     ws.onopen = function () {
       if (state.ws !== ws) return;
       state.connected = true;
+      if (probe) {
+        setConn("", "正在确认是否需要输入姓名…");
+        // 只查询该 IP 本轮是否已有姓名；输入姓名前不上报姓名与哈希
+        ws.send(JSON.stringify({ type: "get_name" }));
+        return;
+      }
       setConn("", "已连接，等待握手…");
       // 姓名与哈希一起上报：服务端先保存姓名，再校验哈希，校验失败时也会保存该姓名
       ws.send(JSON.stringify({ type: "hello", name: state.name || state.serverName, client_hash: hash }));
@@ -869,6 +891,7 @@
       if (state.ws !== ws) return;
       state.connected = false;
       state.handshaken = false;
+      state.connecting = false;
       setWaiting(false);
       if (state.integrityRejected) {
         // 服务端已判定篡改/封禁并断开：不再重连，按原因显示对应提示
@@ -966,6 +989,38 @@
 
   function handleMessage(msg) {
     switch (msg.type) {
+      case "name_known": {
+        // 该 IP 本轮已有姓名（例如重启/刷新客户端）：直接沿用，不再弹出姓名输入框
+        var known = msg.name || "";
+        if (known) {
+          state.serverName = known;
+          state.name = known;
+          els.nameText.textContent = known;
+        }
+        sendHello(state.ws);
+        break;
+      }
+
+      case "name_required": {
+        // 服务端没有该 IP 的姓名记录：先让考生输入姓名，输入完成后才计算并上报姓名与哈希
+        var entered = askName();
+        if (entered === null) {
+          // 取消输入：断开这条探测连接且不自动重连，不上报姓名/哈希
+          state.connecting = false;
+          var probeWs = state.ws;
+          state.ws = null;
+          if (probeWs) { try { probeWs.close(); } catch (e) {} }
+          state.connected = false;
+          setConn("offline", "未输入姓名，尚未连接");
+          showNotice(els.welcomeNotice, "尚未输入姓名，未连接服务端。点击“开始答题”或“查看解析”等操作后会再次询问姓名。", "");
+          break;
+        }
+        state.name = entered;
+        els.nameText.textContent = entered;
+        sendHello(state.ws);
+        break;
+      }
+
       case "handshake":
         state.handshaken = true;
         state.clientIp = msg.client_ip || "";

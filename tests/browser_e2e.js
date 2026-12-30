@@ -98,14 +98,15 @@ async function waitFor(cdp, expr, timeoutMs, label) {
   await cdp.send("Page.navigate", { url: targetUrl });
   await sleep(300);
 
-  // 1) 打开页面先弹出姓名输入框（输入姓名之前不连接、不上报哈希）；输入后才连接并握手（不再弹“成功连接”提示）
+  // 1) 打开页面先连接并发送 get_name 探测该 IP 本轮是否已有姓名；没有记录则弹出姓名输入框（此时尚未上报姓名/哈希），
+  //    输入完成后才计算并上报 hello（不再弹“成功连接”提示）
   await waitFor(cdp, "document.readyState === 'complete' && !!document.getElementById('startBtn')", 15000, "页面加载");
   const deadline1 = Date.now() + 5000;
   while (!dialogs.some((d) => d.type === "prompt" && d.message === "你的名字是？")) {
     if (Date.now() > deadline1) throw new Error("打开页面后没有立刻弹出姓名输入框: " + JSON.stringify(dialogs));
     await sleep(80);
   }
-  log("打开页面立即弹出姓名输入框  ok");
+  log("打开页面先探测姓名，无记录则弹出姓名输入框  ok");
   await waitFor(cdp, "document.getElementById('connStatus').classList.contains('online')", 15000, "输入姓名后连接服务端");
   if (dialogs.some((d) => d.type === "alert")) {
     throw new Error("不应再弹出连接成功提示: " + JSON.stringify(dialogs));
@@ -119,10 +120,15 @@ async function waitFor(cdp, expr, timeoutMs, label) {
   if (dialogs.filter((d) => d.type === "prompt" && d.message === "你的名字是？").length !== 1) {
     throw new Error("姓名输入框应只在连接前询问一次: " + JSON.stringify(dialogs));
   }
-  const helloMsg = await cdp.eval("(window.__sent || []).filter((s) => s.includes('\"hello\"'))[0] || ''");
+  const sentList = await cdp.eval("window.__sent || []");
+  if (!sentList.length || sentList[0] !== JSON.stringify({ type: "get_name" })) {
+    throw new Error("打开页面应只先发送 get_name 姓名探测: " + JSON.stringify(sentList));
+  }
+  const helloMsg = sentList.filter((s) => s.includes('"hello"'))[0] || "";
   if (!helloMsg.includes('"name":"' + studentName + '"') || !/"client_hash":"[0-9a-f]{64}"/.test(helloMsg)) {
     throw new Error("hello 应同时携带姓名与客户端哈希: " + helloMsg);
   }
+  log("姓名探测 get_name 不含姓名/哈希；输入姓名后的 hello 才同时携带姓名与哈希  ok");
   log("hello 同时上报姓名与客户端哈希  ok");
   log("连接前姓名输入框 ok");
   log("未开始考试时提示：考试未开始  ok");

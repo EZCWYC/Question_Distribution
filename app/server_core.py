@@ -555,9 +555,10 @@ class ExamService:
         if not isinstance(mtype, str):
             return [(client_id, self._error("消息缺少 type 字段"))]
 
-        # 客户端完整性校验：启用后，任何未通过 hello 哈希校验的会话都不能继续（含跳过 hello 直接发请求）
+        # 客户端完整性校验：启用后，任何未通过 hello 哈希校验的会话都不能继续（含跳过 hello 直接发请求）；
+        # get_name 只是查询该 IP 是否已有姓名（不含姓名/哈希），在校验前放行
         verify = self.verify_active()
-        if verify and mtype != "hello":
+        if verify and mtype not in ("hello", "get_name"):
             if s.tampered:
                 return [(client_id, self._reject_tampered(s))]
             if not s.verified:
@@ -566,6 +567,9 @@ class ExamService:
                 self._reject_tampered(s)
                 self._changed()
                 return [(client_id, self._tamper_banned_error() if was_blocked else self._tampered_error())]
+
+        if mtype == "get_name":
+            return [(client_id, self._get_name(s))]
 
         if mtype == "hello":
             # 姓名先于哈希校验保存：客户端先让考生输入姓名，再上报姓名与哈希；
@@ -668,6 +672,27 @@ class ExamService:
 
     def _tampered_error(self) -> dict[str, Any]:
         return self._error(CLIENT_TAMPERED, CLIENT_TAMPERED_CODE)
+
+    def _get_name(self, s: ClientSession) -> dict[str, Any]:
+        """查询该 IP 本轮是否已填写过姓名：同一 IP 重启/刷新客户端时免重复输入。
+
+        只回传姓名或“需要输入”，不涉及哈希；客户端确定姓名后才计算并上报姓名与哈希。
+        """
+        if self.verify_active():
+            if s.tampered:
+                return self._reject_tampered(s)
+            if self.state.block_tampered_reconnect and s.ip in self.ip_tamper_blocked:
+                # 本轮被封禁的 IP 重新连接：直接返回封禁提示（无需再询问姓名）
+                self._reject_tampered(s)
+                self._changed()
+                return self._tamper_banned_error()
+        saved = self.ip_names.get(s.ip, "")
+        if saved:
+            if not s.name:
+                s.name = saved
+            self._changed()
+            return {"type": "name_known", "name": saved}
+        return {"type": "name_required", "name": ""}
 
     def _tamper_banned_error(self) -> dict[str, Any]:
         """本轮已被封禁的 IP 再次连接时的错误：客户端显示“此ip因篡改客户端被封禁 / 请联系老师”。"""
