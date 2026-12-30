@@ -203,9 +203,13 @@ class MainWindow(QMainWindow):
         self.service = ExamService(
             on_sessions_changed=self.refresh_table,
             expected_client_hash=client_expected_hash(),
-            # 上一轮得分持久化在配置目录旁的 last_scores.json：服务端结束/重启后客户端重连仍能回显
-            scores_path=self._config_path.with_name("last_scores.json"),
         )
+        # 上一轮得分只在本次服务端运行期间保存在内存；重启服务端后不保留、不显示。
+        # 兼容旧版本：若配置目录旁残留 last_scores.json，启动时清理，避免旧成绩被继续保存/误用。
+        try:
+            self._config_path.with_name("last_scores.json").unlink(missing_ok=True)
+        except OSError:
+            pass
         self.bridge = WebSocketBridge(self)
         self.bridge.clientConnected.connect(self._on_client_connected)
         self.bridge.clientDisconnected.connect(self._on_client_disconnected)

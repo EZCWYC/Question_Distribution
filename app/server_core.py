@@ -7,11 +7,9 @@ Qt 层调用 handle()/client_connected()/client_disconnected()/check_timeouts()�
 from __future__ import annotations
 
 import hmac
-import json
 import time
 import random
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, Callable
 
 from .questions import explanation_question, public_question
@@ -117,7 +115,6 @@ class ExamService:
         points_per_question: int = 1,
         on_sessions_changed: Callable[[], None] | None = None,
         expected_client_hash: str | None = None,
-        scores_path: str | Path | None = None,
     ) -> None:
         self.state = ExamState(
             questions=list(questions or []),
@@ -134,47 +131,12 @@ class ExamService:
         self.ip_tamper_blocked: set[str] = set()
         # 本轮考试各 IP 最后一次填写的姓名：同一场考试不再重复输入姓名
         self.ip_names: dict[str, str] = {}
-        # 本轮考试各 IP 最近一次已完成的测试得分（交卷或超时结算时记录，重开客户端后回显“上一轮得分”）
-        # 传入 scores_path 时持久化到磁盘：服务端结束/重启后客户端重新连接仍能回显上一轮成绩；
-        # 老师开始新一轮（start_exam）时清空并删除该文件。
-        self._scores_path: Path | None = Path(scores_path) if scores_path is not None else None
-        self.ip_last_scores: dict[str, int] = self._load_last_scores()
+        # 本次服务端运行期间各 IP 最近一次已完成的测试得分（交卷或超时结算时记录，重开客户端后回显“上一轮得分”）。
+        # 只保存在内存中，不写磁盘：服务端重启后即清空，不会再显示重启前的上一轮得分；
+        # 老师开始新一轮（start_exam）时同样清空。
+        self.ip_last_scores: dict[str, int] = {}
         # 教师结束考试时冻结的各 IP 本轮题序（下标列表）；新开一轮或重新加载时清空
         self._frozen_orders: dict[str, list[int]] = {}
-
-    # ---------- 上一轮得分的持久化 ----------
-
-    def _load_last_scores(self) -> dict[str, int]:
-        path = self._scores_path
-        if path is None or not path.is_file():
-            return {}
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {}
-        if not isinstance(raw, dict):
-            return {}
-        scores: dict[str, int] = {}
-        for ip, score in raw.items():
-            if isinstance(ip, str) and ip and isinstance(score, int) and not isinstance(score, bool) and score >= 0:
-                scores[ip] = score
-        return scores
-
-    def _save_last_scores(self) -> None:
-        path = self._scores_path
-        if path is None:
-            return
-        try:
-            if not self.ip_last_scores:
-                path.unlink(missing_ok=True)
-                return
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_name(path.name + ".tmp")
-            tmp.write_text(json.dumps(self.ip_last_scores, ensure_ascii=False, indent=2), encoding="utf-8")
-            tmp.replace(path)
-        except OSError:
-            # 持久化只是增强（跨重启回显）：磁盘满/无权限等不能影响正常考试流程
-            pass
 
     # ---------- 状态变更（UI 调用） ----------
 
@@ -229,6 +191,8 @@ class ExamService:
         self.state.has_started = False
         self._frozen_orders.clear()
         self.ip_tamper_blocked.clear()
+        # 切换题库 / 重启监听（界面“应用并重启监听”）同样算重置本轮：上一轮得分不再显示
+        self.ip_last_scores.clear()
 
     def start_exam(self, questions: list[dict[str, Any]], points_per_question: int) -> None:
         """开始一场新考试：清空上一轮成绩与进度，状态置为进行中。"""
@@ -242,7 +206,6 @@ class ExamService:
         self.ip_tamper_blocked.clear()
         self.ip_names.clear()
         self.ip_last_scores.clear()
-        self._save_last_scores()
         for s in self.sessions.values():
             s.name = ""
             s.finished = False
@@ -357,7 +320,6 @@ class ExamService:
         s.elapsed_ms = max(0, int((now - s.started_at) * 1000))
         # 超时自动结算为 0 分：同样记为最近一次完成测试的得分，重开客户端可回显
         self.ip_last_scores[s.ip] = 0
-        self._save_last_scores()
         payload: dict[str, Any] = {"type": "exam_timeout", "message": TIME_UP, "elapsed_ms": s.elapsed_ms}
         # 带上剩余次数等状态：客户端据此提示还能不能重测
         payload.update(self._limits_payload(s, now))
@@ -873,7 +835,6 @@ class ExamService:
         s.elapsed_ms = self._elapsed_ms(message, s, now)
         # 记录该 IP 本轮最近一次完成测试的得分：之后刷新或重新打开客户端，握手即可回显“上一轮得分”
         self.ip_last_scores[s.ip] = s.score
-        self._save_last_scores()
         self._changed()
 
         payload: dict[str, Any] = {

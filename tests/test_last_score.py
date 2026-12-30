@@ -116,6 +116,17 @@ class LastScoreTests(unittest.TestCase):
         notif = dict(svc.exam_started_notifications())["c2"]
         self.assertIsNone(notif["last_score"])
 
+    def test_reset_exam_round_also_clears_last_score(self):
+        """切换题库 / 界面“应用并重启监听”都会调用 reset_exam_round：同样清空上一轮得分。"""
+        svc = _svc()
+        _hello(svc, "c1", "10.0.0.5")
+        _start(svc, "c1", "10.0.0.5")
+        _submit(svc, "c1", "10.0.0.5", ALL_RIGHT)
+        self.assertEqual(svc.ip_last_scores, {"10.0.0.5": 15})
+        svc.reset_exam_round()
+        self.assertEqual(svc.ip_last_scores, {})
+        self.assertIsNone(_hello(svc, "c2", "10.0.0.5")["last_score"])
+
     def test_retest_keeps_last_score_until_new_attempt_finishes(self):
         svc = _svc()
         _hello(svc, "c1", "10.0.0.5")
@@ -133,60 +144,88 @@ class LastScoreTests(unittest.TestCase):
         self.assertEqual(svc.ip_last_scores, {"10.0.0.5": 15})
         self.assertEqual(_hello(svc, "c2", "10.0.0.5")["last_score"], 15)
 
-    def test_last_score_persists_across_server_restart_and_new_round_clears_it(self):
-        """服务端结束/重启后（新进程加载同一份持久化文件）客户端重连仍拿到上一轮成绩；新一轮开始时清空并删除文件。"""
+    def test_last_score_is_memory_only_and_cleared_after_server_restart(self):
+        """上一轮得分只在本次服务端运行期间保存在内存；重启服务端后不再保留/显示上一轮得分。"""
+        svc = _svc()
+        _hello(svc, "c1", "10.0.0.5")
+        _start(svc, "c1", "10.0.0.5")
+        _submit(svc, "c1", "10.0.0.5", TWO_RIGHT)
+        self.assertEqual(svc.ip_last_scores, {"10.0.0.5": 10})
+        # 同一服务端进程内：刷新/重新打开客户端仍回显上一轮得分
+        self.assertEqual(_hello(svc, "c2", "10.0.0.5")["last_score"], 10)
+
+        # 重启服务端（新的服务实例/新进程）：内存记录为空，握手不再回显上一轮得分
+        svc2 = _svc()
+        self.assertEqual(svc2.ip_last_scores, {})
+        hs = _hello(svc2, "c9", "10.0.0.5")
+        self.assertEqual(hs["type"], "handshake")
+        self.assertIsNone(hs["last_score"])
+        self.assertIsNone(_hello(svc2, "other", "10.0.0.6")["last_score"])
+
+        # 同一进程内老师开始新一轮：同样清空上一轮得分
+        svc.start_exam(SAMPLE, 5)
+        self.assertEqual(svc.ip_last_scores, {})
+        hs2 = _hello(svc, "c3", "10.0.0.5")
+        self.assertIsNone(hs2["last_score"])
+
+    def test_mainwindow_does_not_write_last_scores_file_and_clears_legacy_file(self):
+        """MainWindow：交卷不写 last_scores.json（旧版残留文件启动时清理），重启服务端后不显示上一轮得分。"""
         import json as _json
+        import os
         import tempfile
 
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from app.ui import MainWindow
+
+        qt = QApplication.instance() or QApplication([sys.argv[0]])
         with tempfile.TemporaryDirectory() as d:
-            path = Path(d) / "data" / "last_scores.json"
-            svc = ExamService(scores_path=path)
-            svc.start_exam(SAMPLE, 5)
-            _hello(svc, "c1", "10.0.0.5")
-            _start(svc, "c1", "10.0.0.5")
-            _submit(svc, "c1", "10.0.0.5", TWO_RIGHT)
-            self.assertEqual(svc.ip_last_scores, {"10.0.0.5": 10})
-            self.assertTrue(path.is_file())
-            self.assertEqual(_json.loads(path.read_text(encoding="utf-8")), {"10.0.0.5": 10})
+            cfg_path = Path(d) / "config.json"
+            cfg_path.write_text(_json.dumps({
+                "lan_ip": "127.0.0.1", "port": 7899, "points_per_question": 5,
+                "files": [], "active_file": "", "initialized": True,
+            }, ensure_ascii=False), encoding="utf-8")
+            legacy = Path(d) / "last_scores.json"
+            legacy.write_text(_json.dumps({"10.0.0.5": 15}), encoding="utf-8")  # 旧版本残留
 
-            # 模拟服务端进程结束并重新启动：新服务从同一路径恢复上一轮得分
-            svc2 = ExamService(scores_path=path)
-            self.assertEqual(svc2.ip_last_scores, {"10.0.0.5": 10})
-            hs = _hello(svc2, "c9", "10.0.0.5")
-            self.assertEqual(hs["type"], "handshake")
-            self.assertEqual(hs["last_score"], 10)
-            # 其他 IP 就没有上一轮成绩
-            self.assertIsNone(_hello(svc2, "other", "10.0.0.6")["last_score"])
+            win = MainWindow(config_path=cfg_path, auto_start=False)
+            try:
+                # 启动即清理旧版持久化文件，不加载其中旧成绩
+                self.assertFalse(legacy.exists())
+                self.assertEqual(win.service.ip_last_scores, {})
+                svc = win.service
+                good = client_expected_hash()
+                svc.start_exam(SAMPLE, 5)
+                svc.client_connected("c1", "10.0.0.5")
+                svc.handle("c1", "10.0.0.5", {"type": "hello", "name": "张三", "client_hash": good})
+                svc.handle("c1", "10.0.0.5", {"type": "set_name", "name": "张三", "new_attempt": True})
+                res = svc.handle("c1", "10.0.0.5", {"type": "submit", "answers": ALL_RIGHT})[0][1]
+                self.assertEqual((res["type"], res["score"], res["last_score"]), ("result", 15, 15))
+                self.assertEqual(svc.ip_last_scores, {"10.0.0.5": 15})
+                # 交卷后不写出任何持久化文件（旧版路径与 data/ 下都不应出现）
+                self.assertFalse(legacy.exists())
+                self.assertFalse((Path(d) / "data" / "last_scores.json").exists())
+            finally:
+                win.bridge.stop()
+                win.close()
+                win.deleteLater()
+                qt.processEvents()
 
-            # 老师开始新一轮：清空内存与磁盘文件，重启后也不会再显示旧成绩
-            svc2.start_exam(SAMPLE, 5)
-            self.assertEqual(svc2.ip_last_scores, {})
-            self.assertFalse(path.exists())
-            svc3 = ExamService(scores_path=path)
-            self.assertEqual(svc3.ip_last_scores, {})
-            self.assertIsNone(_hello(svc3, "c10", "10.0.0.5")["last_score"])
-
-    def test_timeout_score_persisted_and_corrupt_file_ignored(self):
-        import tempfile
-
-        with tempfile.TemporaryDirectory() as d:
-            path = Path(d) / "last_scores.json"
-            svc = ExamService(scores_path=path)
-            svc.start_exam(SAMPLE, 5)
-            svc.set_limits(max_exam_minutes=1)
-            t0 = 1000.0
-            _hello(svc, "c1", "10.0.0.5")
-            svc.handle("c1", "10.0.0.5", {"type": "set_name", "name": "张三", "new_attempt": True}, now=t0)
-            svc.handle("c1", "10.0.0.5", {"type": "get_question", "index": 1}, now=t0 + 1)
-            svc.check_timeouts(now=t0 + 61)
-            self.assertTrue(path.is_file())
-            self.assertEqual(ExamService(scores_path=path).ip_last_scores, {"10.0.0.5": 0})
-
-            # 损坏/非对象/非法值：忽略并回退为空，不影响启动
-            path.write_text("{broken", encoding="utf-8")
-            self.assertEqual(ExamService(scores_path=path).ip_last_scores, {})
-            path.write_text('{"1.2.3.4": true, "5.6.7.8": -1, "9.9.9.9": "x", "10.0.0.5": 12}', encoding="utf-8")
-            self.assertEqual(ExamService(scores_path=path).ip_last_scores, {"10.0.0.5": 12})
+            # 重启服务端（同一配置目录重新创建 MainWindow）：不保留/不显示上一轮得分
+            win2 = MainWindow(config_path=cfg_path, auto_start=False)
+            try:
+                self.assertEqual(win2.service.ip_last_scores, {})
+                win2.service.client_connected("c9", "10.0.0.5")
+                hs = win2.service.handle("c9", "10.0.0.5", {"type": "hello", "client_hash": client_expected_hash()})[0][1]
+                self.assertEqual(hs["type"], "handshake")
+                self.assertIsNone(hs["last_score"])
+                # 客户端重新打开（刷新手势）：不显示“上一轮得分”
+                self.assertEqual(win2.service.ip_last_scores, {})
+            finally:
+                win2.bridge.stop()
+                win2.close()
+                win2.deleteLater()
+                qt.processEvents()
 
     def test_tampered_or_rejected_client_does_not_change_last_score(self):
         svc = ExamService(expected_client_hash=client_expected_hash())
