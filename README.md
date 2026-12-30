@@ -194,7 +194,7 @@ python app.py
 
 如github下载太慢，可从蓝奏云下载:https://wwbxq.lanzouq.com/iKYig4la411c 密码:qd
 
-**每次推送到 `main` 都会自动发布新版本**：GitHub Actions（`.github/workflows/release.yml`）会运行 `build.bat` 构建最新单文件 exe，自动递增版本号（`v主版本.次版本.修订号`）并创建一个新的 Release（附该 exe）。因此每个提交都对应一个带新版本号的 Release，成品始终与最新代码一致。
+**每次推送到 `main` 都会发布一个新版本**：版本号按 `v主版本.次版本.修订号` 递增创建一个新的 Release（附该版本单文件 exe），确保 Releases 始终对应当前最新提交。
 
 ## 测试
 
