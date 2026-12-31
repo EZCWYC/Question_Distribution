@@ -287,6 +287,25 @@
   }
   .explain-box .back:hover { background: #e3ecfa; }
 
+  /* 客户端防截屏：开启后禁用文本选中，并在窗口失焦/检测到截屏快捷键时用全屏遮罩隐藏内容 */
+  body.anti-screenshot, body.anti-screenshot * {
+    -webkit-user-select: none !important; user-select: none !important;
+    -webkit-touch-callout: none !important;
+  }
+  .screen-shield {
+    position: fixed; inset: 0; z-index: 2147483647; display: none;
+    align-items: center; justify-content: center; padding: 24px; text-align: center;
+    background: #0b1730; color: #e8f0ff;
+  }
+  .screen-shield.show { display: flex; }
+  .screen-shield-box { max-width: 460px; }
+  .screen-shield-title { font-size: 22px; font-weight: 800; margin-bottom: 10px; }
+  .screen-shield-detail { font-size: 14px; line-height: 1.7; color: #b9c8e6; }
+  @media print {
+    body.anti-screenshot .shell, body.anti-screenshot .overlay { display: none !important; }
+    body.anti-screenshot .screen-shield { display: flex !important; position: static; min-height: 100vh; }
+  }
+
   @media (max-width: 560px) {
     body { padding: 16px 10px 32px; }
     .card-top { padding: 14px 18px; }
@@ -393,6 +412,17 @@
   </div>
 </div>
 
+<!-- 服务端主动通知：断开连接 / 立即交卷 / 临时或永久封禁 -->
+<div class="overlay" id="serverNoticeOverlay" role="alertdialog" aria-modal="true" aria-labelledby="serverNoticeTitle">
+  <div class="result">
+    <div class="trophy" aria-hidden="true" style="background: linear-gradient(135deg, #fee2e2, #fecaca); box-shadow: 0 10px 26px rgba(220, 38, 38, .22);">!</div>
+    <div class="forced-title" id="serverNoticeTitle">服务端通知</div>
+    <div class="forced-detail" id="serverNoticeDetail"></div>
+    <button class="retest" id="serverReconnectBtn" type="button" style="display: none;">重新连接</button>
+    <button class="back" id="serverNoticeCloseBtn" type="button" style="margin-top: 12px;">知道了</button>
+  </div>
+</div>
+
 <!-- 题目解析 -->
 <div class="overlay" id="explainOverlay" role="dialog" aria-modal="true" aria-labelledby="explainTitle">
   <div class="explain-box">
@@ -402,24 +432,23 @@
     <button class="back" id="explainCloseBtn" type="button">关闭</button>
   </div>
 </div>
+<!-- 防截屏保护遮罩：开启后窗口失焦/检测到截屏操作时盖住全部考试内容 -->
+<div class="screen-shield" id="screenShield" aria-hidden="true">
+  <div class="screen-shield-box">
+    <div class="screen-shield-title">防截屏保护中</div>
+    <div class="screen-shield-detail">请保持考试窗口在前台；切回考试窗口后内容会自动恢复显示。</div>
+  </div>
+</div>
 <script>(function () {
   "use strict";
 
   // ---------- 客户端完整性：启动时对自身 HTML 求 SHA-256 ----------
-  // 不同电脑/端口生成的客户端只有服务器地址字段不同：求哈希前去掉 var WS_URL 里的地址值，
-  // 得到规范文本（浏览器 DOM 序列化结果，换行统一为 \n、去掉末尾空白）。
-  // 服务端对模板做同样的处理并比对，任何其它改动（脚本、样式、页面结构）都会导致哈希不一致。
+  // 保留 var WS_URL 里的服务器地址字段（IP/端口）：对完整自身 HTML 求 SHA-256
+  // （仅统一换行为 \n、去掉末尾空白，并处理浏览器在脚本尾部补的换行）。
+  // 客户端把自身 WS_URL 与哈希一起上报，服务端按该地址用当前模板现算哈希并比对；
+  // 地址字段、脚本、样式、页面结构任何改动都会导致哈希不一致。
   function canonicalClientSource() {
     var html = document.documentElement.outerHTML;
-    // 运行期拼出标记，避免这段代码自身先被匹配到
-    var marker = "var " + "WS_URL = ";
-    var at = html.indexOf(marker);
-    if (at >= 0) {
-      var q1 = html.indexOf('"', at + marker.length);
-      var q2 = q1 >= 0 ? html.indexOf('";', q1 + 1) : -1;
-      // 去掉地址值本身（含右引号），只保留左引号与分号
-      if (q1 >= 0 && q2 >= 0) html = html.slice(0, q1 + 1) + html.slice(q2 + 1);
-    }
     html = html.replace(/\r\n?/g, "\n").replace(/\s+$/, "");
     // Chromium 解析器会在位于 body 结束标签前的最后一个脚本结束标签之后补一个换行文本节点，
     // 这不是文件内容：仅去掉紧邻 body/html 结束标签的那一个换行，使各浏览器得到同一哈希。
@@ -570,6 +599,12 @@
     explainHint: document.getElementById("explainHint"),
     examExplainBtn: document.getElementById("examExplainBtn"),
     examExplainHint: document.getElementById("examExplainHint"),
+    serverNoticeOverlay: document.getElementById("serverNoticeOverlay"),
+    serverNoticeTitle: document.getElementById("serverNoticeTitle"),
+    serverNoticeDetail: document.getElementById("serverNoticeDetail"),
+    serverReconnectBtn: document.getElementById("serverReconnectBtn"),
+    serverNoticeCloseBtn: document.getElementById("serverNoticeCloseBtn"),
+    screenShield: document.getElementById("screenShield"),
     welcomeExplainBtn: document.getElementById("welcomeExplainBtn"),
     welcomeExplainHint: document.getElementById("welcomeExplainHint"),
     explainOverlay: document.getElementById("explainOverlay"),
@@ -615,7 +650,17 @@
     clientHash: "",          // 启动时对自身 HTML 求得的 SHA-256（已去掉服务器地址字段），随 hello 上报
     connecting: false,       // 正在计算自身哈希/建立连接
     integrityRejected: false, // 服务端判定客户端被篡改或该 IP 被封禁并断开：停止重连并显示提示
-    integrityBanned: false    // 重新连接时该 IP 因篡改被封禁：显示“此ip因篡改客户端被封禁 / 请联系老师”
+    integrityBanned: false,   // 重新连接时该 IP 因篡改被封禁：显示“此ip因篡改客户端被封禁 / 请联系老师”
+    submittingOnStop: false,  // 老师停止考试：已发出自动交卷请求，等待服务端结算结果
+    duplicateRejected: false, // 同一 IP 已有客户端正在测试：第二个客户端被服务端拒绝并断开
+    serverDisconnected: false, // 服务端主动断开了连接（可点击“重新连接”恢复）
+    serverBanned: false,      // 该 IP 已被临时/永久封禁（不自动重连）
+    serverNoticeTitle: "",
+    serverNoticeDetail: "",
+    serverNoticeAction: "",
+    preventScreenshot: false,  // 服务端控制：是否开启客户端防截屏
+    screenShielded: false,     // 当前是否显示防截屏遮罩
+    screenShieldTimer: null    // 快捷键触发遮罩后的恢复定时器
   };
 
   // ---------- 小工具 ----------
@@ -679,7 +724,7 @@
       } else if (state.remainingAttempts > 0) {
         els.attemptsText.textContent = "本轮剩余可测试次数：" + state.remainingAttempts + " 次（共 " + state.maxAttempts + " 次）";
       } else {
-        els.attemptsText.textContent = "本轮可测试次数已用完（上限 " + state.maxAttempts + " 次），请等待老师重新开始考试";
+        els.attemptsText.textContent = "本轮测试次数已用完（最多 " + state.maxAttempts + " 次），请等待老师重新开始考试。";
       }
     } else {
       els.attemptsText.hidden = true;
@@ -737,6 +782,10 @@
     if (typeof msg.show_explanation === "boolean") state.showExplanation = msg.show_explanation;
     if (typeof msg.show_explanation_when_attempts_exhausted === "boolean") {
       state.showExplanationExhausted = msg.show_explanation_when_attempts_exhausted;
+    }
+    if (typeof msg.prevent_screenshot === "boolean") {
+      state.preventScreenshot = msg.prevent_screenshot;
+      applyScreenshotGuard();
     }
     if (typeof msg.explanation_available === "boolean") {
       state.explanationAvailable = msg.explanation_available;
@@ -812,7 +861,7 @@
   }
 
   function connect() {
-    if (state.integrityRejected) return; // 已被判定篡改/封禁：不再重连
+    if (state.integrityRejected || state.duplicateRejected || state.serverBanned) return; // 已被判定篡改/封禁/重复连接：不再重连
     if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) return;
     if (state.connecting) return;
     if (!state.name && !state.serverName) {
@@ -849,7 +898,7 @@
       if (state.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
       state.clientHash = hash;
       setConn("", "已连接，等待握手…");
-      ws.send(JSON.stringify({ type: "hello", name: state.name || state.serverName, client_hash: hash }));
+      ws.send(JSON.stringify({ type: "hello", name: state.name || state.serverName, client_hash: hash, ws_url: WS_URL }));
     }, function () {
       state.connecting = false;
       setConn("offline", "客户端校验失败");
@@ -879,7 +928,7 @@
       }
       setConn("", "已连接，等待握手…");
       // 姓名与哈希一起上报：服务端先保存姓名，再校验哈希，校验失败时也会保存该姓名
-      ws.send(JSON.stringify({ type: "hello", name: state.name || state.serverName, client_hash: hash }));
+      ws.send(JSON.stringify({ type: "hello", name: state.name || state.serverName, client_hash: hash, ws_url: WS_URL }));
     };
     ws.onmessage = function (ev) {
       if (state.ws !== ws) return;
@@ -904,6 +953,24 @@
         }
         return;
       }
+      if (state.duplicateRejected) {
+        // 同一 IP 已有客户端正在测试：第二个客户端被服务端拒绝并断开，不再重连
+        setConn("offline", "重复连接已拒绝");
+        showDuplicateOverlay();
+        return;
+      }
+      if (state.serverBanned) {
+        // 该 IP 被临时/永久封禁：保持封禁提示层，不自动重连
+        setConn("offline", state.serverNoticeTitle || "你已被限制连接");
+        showServerNoticeOverlay(state.serverNoticeTitle, state.serverNoticeDetail, state.serverNoticeAction);
+        return;
+      }
+      if (state.serverDisconnected) {
+        // 老师手动断开了连接：保持提示层，等待考生点击“重新连接”
+        setConn("offline", state.serverNoticeTitle || "老师已断开连接");
+        showServerNoticeOverlay(state.serverNoticeTitle, state.serverNoticeDetail, "disconnect");
+        return;
+      }
       setConn("offline", "连接已断开");
       if (!state.finished) {
         showNotice(state.started ? els.quizNotice : els.welcomeNotice, "与服务端的连接已断开，正在尝试重连…", "err");
@@ -916,6 +983,8 @@
   var TAMPER_MESSAGE = "检测到客户端篡改，拒绝连接";
   var BANNED_MESSAGE = "此ip因篡改客户端被封禁";
   var BANNED_DETAIL = "请联系老师";
+  var DUPLICATE_TITLE = "检测到重复连接";
+  var DUPLICATE_DETAIL = "同一 IP 已有客户端正在测试，无法同时打开第二个客户端。请关闭本页面，继续使用原来的客户端。";
 
   // 服务端判定客户端被篡改：显示不可关闭的提示层，禁用所有作答入口，不再重连
   function showTamperOverlay() {
@@ -956,6 +1025,73 @@
     els.examOverlay.classList.add("show");
   }
 
+  // 同一 IP 已有客户端正在测试：第二个客户端连接被服务端拒绝，显示提示且不再重连
+  function showDuplicateOverlay() {
+    stopTimer();
+    state.waiting = false;
+    state.retesting = false;
+    els.startBtn.disabled = true;
+    els.nextBtn.disabled = true;
+    els.retestBtn.disabled = true;
+    els.examRetestBtn.disabled = true;
+    els.examTitle.textContent = DUPLICATE_TITLE;
+    els.examDetail.textContent = DUPLICATE_DETAIL;
+    els.examRetestBtn.classList.add("hide");
+    els.examRetestHint.classList.add("hide");
+    els.examRetestHint.textContent = "";
+    els.examExplainBtn.classList.add("hide");
+    els.examExplainHint.textContent = "";
+    els.examOverlay.classList.add("show");
+  }
+
+  // 服务端右键操作提示层（断开连接 / 立即交卷 / 临时封禁 / 永久封禁）
+  function showServerNoticeOverlay(title, detail, action) {
+    stopTimer();
+    state.waiting = false;
+    state.retesting = false;
+    els.startBtn.disabled = true;
+    els.nextBtn.disabled = true;
+    els.retestBtn.disabled = true;
+    els.examRetestBtn.disabled = true;
+    state.serverNoticeTitle = title || "";
+    state.serverNoticeDetail = detail || "";
+    state.serverNoticeAction = action || "";
+    els.serverNoticeTitle.textContent = title || "服务端通知";
+    els.serverNoticeDetail.textContent = detail || "";
+    if (action === "disconnect") {
+      els.serverReconnectBtn.textContent = "重新连接";
+      els.serverReconnectBtn.style.display = "";
+    } else if (action === "temp_ban" || action === "ban_forever") {
+      els.serverReconnectBtn.textContent = "尝试重连";
+      els.serverReconnectBtn.style.display = "";
+    } else {
+      els.serverReconnectBtn.style.display = "none";
+    }
+    els.serverNoticeCloseBtn.style.display =
+      (action === "disconnect" || action === "temp_ban" || action === "ban_forever") ? "none" : "";
+    els.serverNoticeOverlay.classList.add("show");
+  }
+
+  function handleServerNotice(msg) {
+    var action = msg.action || "";
+    if (action === "disconnect") {
+      state.serverDisconnected = true;
+      state.serverBanned = false;
+      setConn("offline", msg.title || "老师已断开连接");
+      showServerNoticeOverlay(msg.title || "老师已断开连接", msg.detail || "", "disconnect");
+      return;
+    }
+    if (action === "temp_ban" || action === "ban_forever") {
+      state.serverBanned = true;
+      state.serverDisconnected = false;
+      setConn("offline", msg.title || (action === "temp_ban" ? "你已被暂时限制连接" : "你已被限制连接"));
+      showServerNoticeOverlay(msg.title || (action === "temp_ban" ? "你已被暂时限制连接" : "你已被限制连接"), msg.detail || "", action);
+      return;
+    }
+    // 立即交卷等无需断开连接的提示
+    showServerNoticeOverlay(msg.title || "服务端通知", msg.detail || "", action || "notice");
+  }
+
   // ---------- 禁用 F12 等开发者工具快捷键 ----------
   // 屏蔽 F12 与 Ctrl+Shift+I / J / C / K；考试期间同时屏蔽查看源代码与保存页面的快捷键。
   // 说明：这只是提高门槛的界面限制，不能替代上面的哈希校验（服务端会拒绝被篡改的客户端）。
@@ -978,7 +1114,102 @@
     }
     return false;
   }
+
+  // ---------- 防截屏（服务端可实时开启/关闭，默认关闭） ----------
+  function isScreenshotShortcut(ev) {
+    var key = String(ev.key || "").toLowerCase();
+    var code = ev.code || "";
+    if (key === "printscreen" || ev.keyCode === 44 || code === "PrintScreen") return "PrintScreen";
+    if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey) {
+      if (key === "s" || key === "3" || key === "4" || key === "5" || key === "6") {
+        return (ev.metaKey ? "Win+Shift+" : "Ctrl+Shift+") + key.toUpperCase();
+      }
+    }
+    return "";
+  }
+
+  function showScreenShield() {
+    if (!state.preventScreenshot || !els.screenShield) return;
+    els.screenShield.classList.add("show");
+    state.screenShielded = true;
+  }
+
+  function hideScreenShield() {
+    if (els.screenShield) els.screenShield.classList.remove("show");
+    state.screenShielded = false;
+    if (els.screenShield) els.screenShield.setAttribute("aria-hidden", "true");
+  }
+
+  function applyScreenshotGuard() {
+    var on = !!state.preventScreenshot;
+    if (document.body) document.body.classList.toggle("anti-screenshot", on);
+    if (!on) {
+      if (state.screenShieldTimer) {
+        window.clearTimeout(state.screenShieldTimer);
+        state.screenShieldTimer = null;
+      }
+      hideScreenShield();
+      return;
+    }
+    if (els.screenShield) els.screenShield.setAttribute("aria-hidden", "false");
+    if (document.hidden) showScreenShield();
+  }
+
+  function triggerScreenshotGuard(reason) {
+    if (!state.preventScreenshot) return;
+    showScreenShield();
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        var p = navigator.clipboard.writeText("");
+        if (p && typeof p.catch === "function") p.catch(function () {});
+      }
+    } catch (e) { /* 剪贴板不可用时忽略 */ }
+    if (state.connected && state.ws && state.ws.readyState === WebSocket.OPEN) {
+      try {
+        state.ws.send(JSON.stringify({ type: "screenshot_attempt", method: reason || "截屏操作" }));
+      } catch (e) { /* 忽略上报失败 */ }
+    }
+    if (state.screenShieldTimer) window.clearTimeout(state.screenShieldTimer);
+    state.screenShieldTimer = window.setTimeout(function () {
+      state.screenShieldTimer = null;
+      if (!state.preventScreenshot) return;
+      if (!document.hidden && (!document.hasFocus || document.hasFocus())) hideScreenShield();
+    }, 1200);
+  }
+
+  window.addEventListener("blur", function () {
+    if (state.preventScreenshot) showScreenShield();
+  });
+  window.addEventListener("focus", function () {
+    if (state.preventScreenshot) hideScreenShield();
+  });
+  document.addEventListener("visibilitychange", function () {
+    if (!state.preventScreenshot) return;
+    if (document.hidden) showScreenShield();
+    else if (!document.hasFocus || document.hasFocus()) hideScreenShield();
+  });
+  document.addEventListener("copy", function (ev) {
+    if (!state.preventScreenshot) return;
+    ev.preventDefault();
+    triggerScreenshotGuard("复制内容");
+  }, true);
+  document.addEventListener("cut", function (ev) {
+    if (!state.preventScreenshot) return;
+    ev.preventDefault();
+    triggerScreenshotGuard("剪切内容");
+  }, true);
+
   window.addEventListener("keydown", function (ev) {
+    if (state.preventScreenshot) {
+      var shot = isScreenshotShortcut(ev);
+      if (shot) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+        triggerScreenshotGuard(shot);
+        return false;
+      }
+    }
     if (isDevToolsShortcut(ev) || (state.started && !state.finished && isSourceShortcut(ev))) {
       ev.preventDefault();
       ev.stopPropagation();
@@ -1037,6 +1268,18 @@
           state.name = msg.name;
           els.nameText.textContent = msg.name;
         }
+        if (msg.restarted) {
+          // 老师断开连接后的重连：服务端已预先扣除 1 次测试次数且不继承旧进度；
+          // 这里回到主界面（不自动进入答题），考生点击“开始答题”后再开始新的作答与计时。
+          state.submittingOnStop = false;
+          state.examEnded = false;
+          state.lastAnswers = [];
+          els.resultOverlay.classList.remove("show");
+          els.examOverlay.classList.remove("show");
+          resetToWelcome("已重新连接，请点击“开始答题”重新开始测试。");
+          applyLimits(msg);
+          break;
+        }
         applyLimits(msg);
         // 次数用完时“开始答题”保持置灰（applyLimits 会处理）
         els.startBtn.disabled = state.started || (state.remainingAttempts != null && state.remainingAttempts <= 0);
@@ -1086,6 +1329,11 @@
       case "result":
         showResult(msg);
         applyLimits(msg);
+        if (msg.teacher_title) {
+          // 老师“立即交卷”：成绩已结算，用与断开连接相似的提示层显示（含得分与剩余次数已清空说明）
+          els.resultOverlay.classList.remove("show");
+          showServerNoticeOverlay(msg.teacher_title, msg.teacher_detail || "", "force_submit");
+        }
         break;
 
       case "retest_ack":
@@ -1115,6 +1363,8 @@
         // 老师开始了新一轮：次数已重新计数，界面回到欢迎页可再次“开始答题”
         state.retesting = false;
         state.examEnded = false;
+        // 新一轮：清掉本地残留的上一轮作答，避免查看解析时把上一轮答案当成本轮答案上报
+        state.lastAnswers = [];
         if (msg.name) {
           state.serverName = msg.name;
           state.name = msg.name;
@@ -1139,7 +1389,12 @@
         state.examEnded = true;
         applyLimits(msg);
         if (!state.finished) {
-          forceEnd("考试已停止", "老师已停止本轮考试，当前无法继续作答。请等待老师重新开始考试。");
+          if (state.started) {
+            // 正在作答的考生：立刻把当前已选答案提交给服务端结算（服务端允许部分作答，未答按错计）
+            submitOnStop();
+          } else {
+            forceEnd("考试已停止", "老师已停止本轮考试，当前无法继续作答。请等待老师重新开始考试。");
+          }
         } else {
           // 已交卷/已超时的考生：不打断结果页，只把状态同步为“考试已结束”
           renderAttempts();
@@ -1153,6 +1408,19 @@
         state.lastScore = 0;
         applyLimits(msg);
         forceEnd("考试时间已到", "本场考试已超过最长测试时间，系统已自动结束作答。若本轮还有剩余次数，可直接点击“重新测试”。");
+        break;
+
+      case "teacher_force_submit":
+        // 老师右键“立即交卷”：立刻提交已选答案（服务端已授权部分作答），等待 result 结算
+        submitForTeacher();
+        break;
+
+      case "server_notice":
+        handleServerNotice(msg);
+        break;
+
+      case "server_message":
+        window.alert("来自服务端的消息:" + (msg.information || ""));
         break;
 
       case "error":
@@ -1173,6 +1441,14 @@
           showBanOverlay();
           return;
         }
+        if (msg.code === "duplicate_client") {
+          // 同一 IP 已有客户端正在测试：第二个客户端被服务端自动拒绝
+          state.duplicateRejected = true;
+          state.examEnded = false;
+          setConn("offline", "重复连接已拒绝");
+          showDuplicateOverlay();
+          return;
+        }
         handleError(msg.message || "请求失败", msg.code || "");
         break;
 
@@ -1184,6 +1460,7 @@
   function forceEnd(title, detail) {
     if (state.answers.length) state.lastAnswers = state.answers.slice();
     stopTimer();
+    state.submittingOnStop = false;
     state.finished = true;
     state.started = false;
     state.currentIndex = 0;
@@ -1268,6 +1545,7 @@
 
   function resetToWelcome(message) {
     stopTimer();
+    state.submittingOnStop = false;
     state.started = false;
     state.finished = false;
     state.waiting = false;
@@ -1311,6 +1589,7 @@
   function startAnswering(name) {
     state.name = name;
     els.nameText.textContent = name;
+    state.submittingOnStop = false;
 
     els.resultOverlay.classList.remove("show");
     els.examOverlay.classList.remove("show");
@@ -1321,6 +1600,7 @@
     state.currentIndex = 0;
     state.currentQuestion = null;
     state.answers = [];
+    state.lastAnswers = [];
     state.selected = "";
     state.fetchingQuestion = false;
     // 从点击“开始答题”的这一刻开始计时（不是收到第一题时）
@@ -1497,10 +1777,76 @@
     }
   }
 
+  // 老师点击“停止考试”：正在作答的客户端立刻提交当前已选答案（可少于总题数），由服务端结算分数
+  function submitOnStop() {
+    if (state.submittingOnStop || state.finished) return;
+    if (!state.started) return;
+    state.submittingOnStop = true;
+    state.waiting = true;
+    els.nextBtn.disabled = true;
+    tickTimer();
+    stopTimer();
+    // 当前题已选择但还没点“下一题”的答案也要一并提交
+    if (state.selected) saveCurrentAnswer();
+    var answers = state.answers.slice();
+    state.lastAnswers = answers.slice();
+    var elapsedMs = state.elapsedMs;
+    var payload = {
+      type: "submit",
+      force: true,
+      name: state.name,
+      ip: state.clientIp || "",
+      elapsed_ms: elapsedMs,
+      elapsed_seconds: Number((elapsedMs / 1000).toFixed(1)),
+      submitted_at: new Date().toISOString(),
+      answers: answers
+    };
+    if (!send(payload)) {
+      state.submittingOnStop = false;
+      state.waiting = false;
+      forceEnd("考试已停止", "老师已停止本轮考试，但连接已断开，无法自动提交答案，请等待老师重新开始考试。");
+    }
+  }
+
+  // 老师右键“立即交卷”：立刻提交当前已选答案（服务端已授权强制部分作答），等待 result 结算与提示
+  function submitForTeacher() {
+    if (state.submittingOnStop || state.finished) return;
+    if (!state.started) return;
+    state.submittingOnStop = true;
+    state.waiting = true;
+    els.nextBtn.disabled = true;
+    tickTimer();
+    stopTimer();
+    if (state.selected) saveCurrentAnswer();
+    var answers = state.answers.slice();
+    state.lastAnswers = answers.slice();
+    var elapsedMs = state.elapsedMs;
+    var payload = {
+      type: "submit",
+      force: true,
+      name: state.name,
+      ip: state.clientIp || "",
+      elapsed_ms: elapsedMs,
+      elapsed_seconds: Number((elapsedMs / 1000).toFixed(1)),
+      submitted_at: new Date().toISOString(),
+      answers: answers
+    };
+    if (!send(payload)) {
+      state.submittingOnStop = false;
+      state.waiting = false;
+      showServerNoticeOverlay(
+        "老师已要求立即交卷",
+        "与服务器的连接已断开，无法完成立即交卷，请重新连接后再试或联系老师。",
+        "notice"
+      );
+    }
+  }
+
   function showResult(msg) {
     state.finished = true;
     state.started = false;
     state.waiting = false;
+    state.submittingOnStop = false;
     stopTimer();
     state.deadlineAt = null;
     var score = msg.score != null ? msg.score : 0;
@@ -1514,6 +1860,9 @@
       (msg.total != null ? msg.total : state.total) + " 题 · 每题 " +
       (msg.points_per_question != null ? msg.points_per_question : "-") + " 分 · 用时 " +
       formatTime(Number(msg.elapsed_ms) || state.elapsedMs);
+    if (msg.forced) {
+      els.resultDetail.textContent += " · 老师已停止考试，已自动交卷";
+    }
     els.resultOverlay.classList.add("show");
     renderExplainEntry();
     setConn("online", "测试已结束");
@@ -1592,6 +1941,32 @@
   });
   els.examAckBtn.addEventListener("click", function () {
     backToWelcome("");
+  });
+  els.serverNoticeCloseBtn.addEventListener("click", function () {
+    els.serverNoticeOverlay.classList.remove("show");
+    state.serverNoticeAction = "";
+    backToWelcome("");
+  });
+  els.serverReconnectBtn.addEventListener("click", function () {
+    if (!state.serverDisconnected && !state.serverBanned) return;
+    els.serverNoticeOverlay.classList.remove("show");
+    state.serverDisconnected = false;
+    state.serverBanned = false;
+    state.serverNoticeTitle = "";
+    state.serverNoticeDetail = "";
+    state.serverNoticeAction = "";
+    var oldWs = state.ws;
+    state.ws = null;
+    state.connected = false;
+    state.handshaken = false;
+    state.connecting = false;
+    if (oldWs) { try { oldWs.close(); } catch (e) {} }
+    setConn("", "正在重新连接…");
+    if (state.started && !state.finished) {
+      stopTimer();
+      state.timerId = window.setInterval(tickTimer, 250);
+    }
+    connect();
   });
 
   function requestRetest(hintEl) {

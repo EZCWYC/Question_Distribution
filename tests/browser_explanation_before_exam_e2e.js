@@ -93,7 +93,7 @@ async function rawRequest(type) {
         resolve(JSON.parse(ev.data));
       }, { once: true });
     });
-    ws.send(JSON.stringify({ type: "hello", client_hash: clientHash }));
+    ws.send(JSON.stringify({ type: "hello", client_hash: clientHash, ws_url: wsUrl }));
     const hs = await recv();
     if (hs.type !== "handshake") throw new Error("原始连接握手失败: " + JSON.stringify(hs));
     ws.send(JSON.stringify({ type }));

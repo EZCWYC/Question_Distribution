@@ -22,8 +22,11 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
+    QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QRadioButton,
@@ -37,8 +40,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .client_builder import client_expected_hash, generate_client
+from .client_builder import generate_client, make_expected_hash_provider
 from .config import (
+    DEFAULT_REASON_PRESETS,
     DISPLAY_ORDER_SCORE,
     DISPLAY_ORDER_SUBMIT,
     load_config,
@@ -63,6 +67,12 @@ from .questions import QuestionFileError, load_questions
 from .server_core import (
     CLIENT_TAMPERED,
     CLIENT_TAMPERED_CODE,
+    DEFAULT_DISCONNECT_REASON,
+    DEFAULT_PERMANENT_BAN_REASON,
+    DEFAULT_SUBMIT_REASON,
+    DEFAULT_TEMP_BAN_REASON,
+    DUPLICATE_CLIENT,
+    DUPLICATE_CLIENT_CODE,
     EXAM_STOPPED,
     IP_TAMPER_BANNED,
     IP_TAMPER_BANNED_CODE,
@@ -210,6 +220,149 @@ def apply_light_theme(app: QApplication | None = None) -> None:
     app.setPalette(pal)
 
 
+class WheelSafeComboBox(QComboBox):
+    """下拉列表：忽略鼠标滚轮对当前项的切换，避免滚动页面时误改选项。"""
+
+    def wheelEvent(self, event: Any) -> None:  # noqa: N802 - Qt API
+        event.ignore()
+
+
+class ReasonDialog(QDialog):
+    """右键操作的原因输入对话框：支持手动输入、选择预设、新增/删除预设；空输入使用默认原因。"""
+
+    def __init__(
+        self,
+        parent: QWidget | None,
+        window_title: str,
+        heading: str,
+        reason_label: str,
+        presets: list[str] | None,
+        default_reason: str,
+        confirm_text: str = "确定",
+        on_presets_changed: Any = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("reasonDialog")
+        self.setWindowTitle(window_title)
+        self.setModal(True)
+        self.setMinimumWidth(460)
+        self.default_reason = default_reason or ""
+        self.presets: list[str] = list(presets or [])
+        self._on_presets_changed = on_presets_changed
+        self.reason_value = self.default_reason
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 18, 22, 16)
+        layout.setSpacing(8)
+        self.heading_label = QLabel(heading)
+        self.heading_label.setWordWrap(True)
+        self.heading_label.setStyleSheet("font-size: 16px; font-weight: 700; color: #0f1e3d;")
+        layout.addWidget(self.heading_label)
+        layout.addSpacing(4)
+        self.reason_label = QLabel(reason_label)
+        layout.addWidget(self.reason_label)
+
+        # 原因输入框与预设下拉列表分开：输入框负责手动输入，下拉列表只负责选择预设
+        self.input = QLineEdit()
+        self.input.setMaxLength(200)
+        self.input.setPlaceholderText(f"可输入原因；留空使用默认原因：{self.default_reason}")
+        layout.addWidget(self.input)
+        layout.addWidget(QLabel("或从预设列表选择："))
+        preset_row = QHBoxLayout()
+        self.preset_combo = WheelSafeComboBox()
+        self.preset_combo.addItems(self.presets)
+        self.preset_combo.setCurrentIndex(-1)
+        self.preset_combo.setPlaceholderText("请选择预设")
+        self.preset_combo.currentIndexChanged.connect(self._on_preset_selected)
+        self.add_preset_btn = QPushButton("新增预设…")
+        self.add_preset_btn.clicked.connect(self._add_preset)
+        self.delete_preset_btn = QPushButton("删除预设")
+        self.delete_preset_btn.clicked.connect(self._delete_preset)
+        preset_row.addWidget(self.preset_combo, 1)
+        preset_row.addWidget(self.add_preset_btn)
+        preset_row.addWidget(self.delete_preset_btn)
+        layout.addLayout(preset_row)
+        self.preset_hint = QLabel("")
+        self.preset_hint.setWordWrap(True)
+        layout.addWidget(self.preset_hint)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        self.cancel_btn = QPushButton("取消")
+        self.confirm_btn = QPushButton(confirm_text, objectName="primaryBtn")
+        self.confirm_btn.setDefault(True)
+        btn_row.addWidget(self.cancel_btn)
+        btn_row.addWidget(self.confirm_btn)
+        layout.addLayout(btn_row)
+        self.cancel_btn.clicked.connect(self.reject)
+        self.confirm_btn.clicked.connect(self._confirm)
+
+    def _on_preset_selected(self, index: int) -> None:
+        text = self.preset_combo.itemText(index).strip() if index >= 0 else ""
+        if text:
+            self.input.setText(text)
+            self.preset_hint.setText("")
+
+    def _notify_presets(self) -> None:
+        if self._on_presets_changed is not None:
+            self._on_presets_changed(list(self.presets))
+
+    def _add_preset(self) -> None:
+        text, ok = QInputDialog.getText(self, "新增预设", "输入新的原因预设：")
+        if not ok:
+            return
+        clean = (text or "").strip()[:200]
+        if not clean:
+            self.preset_hint.setText("预设内容不能为空。")
+            return
+        if clean in self.presets:
+            idx = self.preset_combo.findText(clean)
+            if idx >= 0:
+                self.preset_combo.setCurrentIndex(idx)
+            self.input.setText(clean)
+            self.preset_hint.setText("该预设已存在，已填入输入框：" + clean)
+            return
+        self.presets.append(clean)
+        self.preset_combo.blockSignals(True)
+        self.preset_combo.addItem(clean)
+        self.preset_combo.setCurrentIndex(len(self.presets) - 1)
+        self.preset_combo.blockSignals(False)
+        self.input.setText(clean)
+        self._notify_presets()
+        self.preset_hint.setText("已新增预设：" + clean)
+
+    def _delete_preset(self) -> None:
+        idx = self.preset_combo.currentIndex()
+        current = self.preset_combo.itemText(idx).strip() if idx >= 0 else ""
+        if not current:
+            current = (self.input.text() or "").strip()
+            if current not in self.presets:
+                self.preset_hint.setText("请先从下拉列表选择要删除的预设。")
+                return
+        if current not in self.presets:
+            self.preset_hint.setText("这个原因不是已保存的预设，无需删除。")
+            return
+        self.presets.remove(current)
+        self.preset_combo.blockSignals(True)
+        combo_idx = self.preset_combo.findText(current)
+        if combo_idx >= 0:
+            self.preset_combo.removeItem(combo_idx)
+        self.preset_combo.setCurrentIndex(-1)
+        self.preset_combo.blockSignals(False)
+        if (self.input.text() or "").strip() == current:
+            self.input.clear()
+        self._notify_presets()
+        self.preset_hint.setText("已删除预设：" + current)
+
+    def _confirm(self) -> None:
+        value = (self.input.text() or "").strip()
+        self.reason_value = value or self.default_reason
+        self.accept()
+
+    def reason(self) -> str:
+        return self.reason_value or self.default_reason
+
+
 class MainWindow(QMainWindow):
     def __init__(self, config_path: Path | None = None, auto_start: bool = True, initial_port: int | None = None) -> None:
         super().__init__()
@@ -225,7 +378,8 @@ class MainWindow(QMainWindow):
         # 客户端完整性校验：期望哈希由内置模板（去掉服务器地址字段后）计算，客户端 hello 上报的哈希必须一致
         self.service = ExamService(
             on_sessions_changed=self.refresh_table,
-            expected_client_hash=client_expected_hash(),
+            # 不写死/预计算固定哈希：按每个客户端 hello 上报的 ws_url（HTML 里的 IP/端口字段）现算期望哈希
+            expected_hash_provider=make_expected_hash_provider(),
         )
         # 上一轮得分只在本次服务端运行期间保存在内存；重启服务端后不保留、不显示。
         # 兼容旧版本：若配置目录旁残留 last_scores.json，启动时清理，避免旧成绩被继续保存/误用。
@@ -437,6 +591,8 @@ class MainWindow(QMainWindow):
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(True)
         self.table.setWordWrap(False)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._show_client_context_menu)
         hh = self.table.horizontalHeader()
         hh.setMinimumSectionSize(64)
         hh.setStretchLastSection(False)
@@ -711,6 +867,24 @@ class MainWindow(QMainWindow):
         self.block_tampered_hint.setWordWrap(True)
         itg.addWidget(self.block_tampered_hint)
         layout.addWidget(integrity_box)
+
+        # 客户端防截屏
+        screenshot_box = QGroupBox("客户端防截屏")
+        sg = QVBoxLayout(screenshot_box)
+        sg.setSpacing(10)
+        self.screenshot_check = QCheckBox("是否开启客户端防截屏")
+        self.screenshot_check.setToolTip("开启后客户端会拦截截屏快捷键、清空剪贴板，并在窗口失焦时遮住考试内容")
+        self.screenshot_check.toggled.connect(self._on_screenshot_toggled)
+        sg.addWidget(self.screenshot_check)
+        self.screenshot_hint = QLabel(
+            "开启后，客户端会拦截 PrintScreen、Win+Shift+S、Ctrl+Shift+S 等截屏快捷键，清除剪贴板内容，"
+            "并在窗口失去焦点或切换到其它程序时立即用全屏遮罩隐藏考试内容，切回客户端后恢复显示；"
+            "同时禁止复制/剪切文本。开关修改后立即保存并实时推送给在线客户端。"
+            "浏览器内无法阻止手机拍照、外部采集卡或系统级强制截屏，这些仍需现场监考。"
+        )
+        self.screenshot_hint.setWordWrap(True)
+        sg.addWidget(self.screenshot_hint)
+        layout.addWidget(screenshot_box)
         layout.addStretch(1)
         return scroll
 
@@ -792,6 +966,9 @@ class MainWindow(QMainWindow):
         self.block_tampered_check.blockSignals(True)
         self.block_tampered_check.setChecked(bool(self.cfg.get("block_tampered_reconnect", True)))
         self.block_tampered_check.blockSignals(False)
+        self.screenshot_check.blockSignals(True)
+        self.screenshot_check.setChecked(bool(self.cfg.get("prevent_screenshot", False)))
+        self.screenshot_check.blockSignals(False)
         self.service.set_points(self.points_spin.value())
         self.service.set_limits(
             self.max_attempts_spin.value(),
@@ -801,6 +978,7 @@ class MainWindow(QMainWindow):
             self.explain_exhausted_check.isChecked(),
             self.integrity_check.isChecked(),
             self.block_tampered_check.isChecked(),
+            prevent_screenshot=self.screenshot_check.isChecked(),
         )
         self._update_limits_hint()
 
@@ -865,6 +1043,17 @@ class MainWindow(QMainWindow):
             "已开启客户端完整性校验：客户端输入姓名后上报哈希校验，不一致将提示篡改并断开"
             if checked
             else "已关闭客户端完整性校验：不校验客户端哈希，任何客户端均可连接"
+        )
+
+    def _on_screenshot_toggled(self, checked: bool) -> None:
+        self.cfg["prevent_screenshot"] = bool(checked)
+        self._save_cfg()
+        self.service.set_limits(prevent_screenshot=bool(checked))
+        self._push_limits_to_clients()
+        self._set_status(
+            "已开启客户端防截屏：拦截截屏快捷键/失焦遮罩，并已实时推送给在线客户端"
+            if checked
+            else "已关闭客户端防截屏：客户端恢复普通显示与复制"
         )
 
     def _on_block_tampered_toggled(self, checked: bool) -> None:
@@ -1260,6 +1449,20 @@ class MainWindow(QMainWindow):
 
     def _on_client_connected(self, cid: str, ip: str) -> None:
         self.service.client_connected(cid, ip)
+        s = self.service.sessions.get(cid)
+        if s is not None and getattr(s, "ban_kind", ""):
+            # 被临时/永久封禁的 IP 再连接：只发送封禁提示并断开，不进入列表
+            self.bridge.send_json(cid, self.service.ban_notice_for_session(s))
+            self.bridge.close_client(cid, 1008, s.ban_kind)
+            scope = "封禁" if s.ban_kind == "permanent_ban" else "临时封禁"
+            self._set_status(f"已拒绝客户端 {ip}：该 IP 已被{scope}（已断开）")
+            self.refresh_table()
+            return
+        if s is not None and getattr(s, "duplicate_rejected", False):
+            # 同一 IP 已有客户端正在测试：立即把拒绝错误发给第二个连接并断开，不进入列表
+            self.bridge.send_json(cid, self.service._duplicate_client_error())
+            self._reject_duplicate_client(cid, ip)
+            return
         self._set_status(f"客户端已连接：{ip}")
 
     def _on_client_disconnected(self, cid: str) -> None:
@@ -1268,6 +1471,14 @@ class MainWindow(QMainWindow):
     def _on_message(self, cid: str, ip: str, payload: Any) -> None:
         for target, reply in self.service.handle(cid, ip, payload):
             self.bridge.send_json(target, reply)
+            if isinstance(reply, dict) and reply.get("type") == "server_notice":
+                action = reply.get("action")
+                if action in ("temp_ban", "ban_forever"):
+                    self.bridge.close_client(cid, 1008, action)
+                continue
+            if isinstance(reply, dict) and reply.get("type") == "result" and reply.get("teacher_action") == "force_submit":
+                self._set_status(f"{reply.get('name') or '考生'} 已交卷，成绩 {reply.get('score')} 分")
+                continue
             if isinstance(reply, dict) and reply.get("type") == "error":
                 code = reply.get("code")
                 if code == CLIENT_TAMPERED_CODE:
@@ -1276,6 +1487,14 @@ class MainWindow(QMainWindow):
                 elif code == IP_TAMPER_BANNED_CODE:
                     # 本轮被封禁的 IP 重新连接：已回复“此ip因篡改客户端被封禁 / 请联系老师”，随即断开
                     self._reject_banned_client(cid, ip)
+                elif code == DUPLICATE_CLIENT_CODE:
+                    # 同一 IP 已有客户端正在测试：拒绝第二个连接并断开
+                    self._reject_duplicate_client(cid, ip)
+        if isinstance(payload, dict) and payload.get("type") == "screenshot_attempt":
+            s = self.service.sessions.get(cid)
+            if s is not None and self.service.state.prevent_screenshot:
+                method = s.last_screenshot_method or "截屏操作"
+                self._set_status(f"{s.name or ip} 触发了防截屏保护（{method}）")
 
     def _reject_tampered_client(self, cid: str, ip: str) -> None:
         self.bridge.close_client(cid, 1008, CLIENT_TAMPERED_CODE)
@@ -1287,6 +1506,244 @@ class MainWindow(QMainWindow):
         self._set_status(f"已拒绝客户端 {ip}：{IP_TAMPER_BANNED}（已断开）")
         self.refresh_table()
 
+    def _reject_duplicate_client(self, cid: str, ip: str) -> None:
+        self.bridge.close_client(cid, 1008, DUPLICATE_CLIENT_CODE)
+        self._set_status(f"已拒绝客户端 {ip}：{DUPLICATE_CLIENT}（已断开）")
+        self.refresh_table()
+
+    # ------------------------------------------------------------------ 右键客户端操作
+    def _feedback(self, title: str, text: str, warning: bool = False) -> None:
+        """操作反馈：状态栏 + 弹窗提示（例如“消息发送成功”）。"""
+        self._set_status(text)
+        if warning:
+            QMessageBox.warning(self, title, text)
+        else:
+            QMessageBox.information(self, title, text)
+
+    def _save_reason_presets(self, presets: list[str]) -> None:
+        self.cfg["reason_presets"] = list(presets)
+        self._save_cfg()
+        self._set_status(f"已保存原因预设（共 {len(presets)} 条）")
+
+    def _ask_reason(
+        self,
+        window_title: str,
+        heading: str,
+        reason_label: str,
+        default_reason: str,
+        confirm_text: str = "确定",
+    ) -> tuple[bool, str]:
+        """弹出原因对话框；返回 (是否确定, 原因)；空输入时使用 default_reason。"""
+        presets = self.cfg.get("reason_presets")
+        if not isinstance(presets, list):
+            presets = list(DEFAULT_REASON_PRESETS)
+        dlg = ReasonDialog(
+            self, window_title, heading, reason_label, presets, default_reason,
+            confirm_text, on_presets_changed=self._save_reason_presets,
+        )
+        self.last_reason_dialog = dlg
+        if dlg.exec() == QDialog.Accepted:
+            return True, dlg.reason()
+        return False, ""
+
+    def _ask_message(self, recipient_label: str) -> tuple[bool, str]:
+        text, ok = QInputDialog.getText(self, "发送消息", f"发送给 {recipient_label} 的消息：")
+        if not ok:
+            return False, ""
+        return True, (text or "").strip()
+
+    @staticmethod
+    def _session_label(s: Any) -> str:
+        return f"{s.name or '未填写姓名'}({s.ip})"
+
+    def _resolve_action_session(self, cid: str) -> Any:
+        """右键/反馈操作实际作用的会话。
+
+        同一 IP 在列表中可能仍显示已完成测试的旧会话（保成绩行），但此时客户端可能已重新连上：
+        只要该 IP 有在线连接，断开连接/发送消息/立即交卷/封禁等操作都应作用于这个在线会话，
+        不能再把列表里的旧会话 id 当作“离线客户端”。
+        """
+        s = self.service.sessions.get(cid)
+        if s is None:
+            return None
+        if s.connected and not getattr(s, "duplicate_rejected", False) and not getattr(s, "ban_kind", ""):
+            return s
+        for other in reversed(list(self.service.sessions.values())):
+            if (
+                other.ip == s.ip
+                and other.connected
+                and not getattr(other, "duplicate_rejected", False)
+                and not getattr(other, "ban_kind", "")
+            ):
+                return other
+        return s
+
+    def _resolve_action_cid(self, cid: str) -> str | None:
+        s = self._resolve_action_session(cid)
+        return s.client_id if s is not None else None
+
+    def _build_client_context_menu(self, cid: str) -> QMenu:
+        menu = QMenu(self)
+        s = self._resolve_action_session(cid)
+        if s is not None:
+            cid = s.client_id
+        ip = s.ip if s is not None else ""
+        temp_banned = bool(ip and ip in self.service.ip_temp_bans)
+        perm_banned = bool(ip and ip in self.service.ip_permanent_bans)
+        act_disconnect = menu.addAction("断开连接")
+        act_disconnect.triggered.connect(lambda _checked=False, cid=cid: self._action_disconnect_client(cid))
+        act_submit = menu.addAction("立即交卷")
+        act_submit.triggered.connect(lambda _checked=False, cid=cid: self._action_force_submit_client(cid))
+        act_temp = menu.addAction("解除临时封禁" if temp_banned else "临时封禁该ip")
+        if perm_banned:
+            act_temp.setEnabled(False)
+        elif temp_banned:
+            act_temp.triggered.connect(lambda _checked=False, cid=cid: self._action_unban_client(cid, False))
+        else:
+            act_temp.triggered.connect(lambda _checked=False, cid=cid: self._action_ban_client(cid, False))
+        act_perm = menu.addAction("解除封禁" if perm_banned else "封禁该ip")
+        if perm_banned:
+            act_perm.triggered.connect(lambda _checked=False, cid=cid: self._action_unban_client(cid, True))
+        else:
+            act_perm.triggered.connect(lambda _checked=False, cid=cid: self._action_ban_client(cid, True))
+        menu.addSeparator()
+        act_msg = menu.addAction("发送消息")
+        act_msg.triggered.connect(lambda _checked=False, cid=cid: self._action_send_message(cid))
+        return menu
+
+    def _show_client_context_menu(self, pos: Any) -> None:
+        row = self.table.rowAt(pos.y())
+        if row < 0 or row >= len(self._row_ids):
+            return
+        cid = self._row_ids[row]
+        if cid not in self.service.sessions:
+            return
+        menu = self._build_client_context_menu(cid)
+        menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    def _action_disconnect_client(self, cid: str) -> None:
+        s = self._resolve_action_session(cid)
+        if s is None:
+            self._feedback("操作失败", "找不到该客户端会话。", warning=True)
+            return
+        cid = s.client_id
+        label = self._session_label(s)
+        ok, reason = self._ask_reason(
+            "断开连接", f"确定断开与{label}的连接吗", "断开连接原因", DEFAULT_DISCONNECT_REASON, "确定断开",
+        )
+        if not ok:
+            return
+        if not s.connected:
+            self._feedback("无法断开", f"客户端 {label} 当前未连接。", warning=True)
+            return
+        payload = self.service.teacher_disconnect(cid, reason)
+        if payload is None:
+            self._feedback("操作失败", "找不到该客户端会话。", warning=True)
+            return
+        self.bridge.send_json(cid, payload)
+        self.bridge.close_client(cid, 1008, "server_disconnect")
+        self._feedback("操作成功", f"已断开与{label}的连接，对方重新连接后将重新开始测试。")
+        self.refresh_table()
+
+    def _action_force_submit_client(self, cid: str) -> None:
+        s = self._resolve_action_session(cid)
+        if s is None:
+            self._feedback("操作失败", "找不到该客户端会话。", warning=True)
+            return
+        cid = s.client_id
+        label = self._session_label(s)
+        ok, reason = self._ask_reason(
+            "立即交卷", f"确定要求{label}立即交卷吗", "立即交卷原因", DEFAULT_SUBMIT_REASON, "确定交卷",
+        )
+        if not ok:
+            return
+        payload = self.service.teacher_force_submit(cid, reason)
+        if payload is None:
+            self._feedback("操作失败", "找不到该客户端会话。", warning=True)
+            return
+        if s.connected:
+            self.bridge.send_json(cid, payload)
+            if payload.get("type") == "teacher_force_submit":
+                self._feedback("操作成功", f"已通知{label}立即交卷，正在结算成绩。")
+            else:
+                self._feedback("操作成功", f"已通知{label}：当前尚未开始答题，无需交卷。")
+        else:
+            self._feedback("操作成功", f"客户端 {label} 当前离线，无法通知其立即交卷。")
+        self.refresh_table()
+
+    def _action_ban_client(self, cid: str, permanent: bool) -> None:
+        s = self._resolve_action_session(cid)
+        if s is None:
+            self._feedback("操作失败", "找不到该客户端会话。", warning=True)
+            return
+        cid = s.client_id
+        label = self._session_label(s)
+        if permanent:
+            title, heading = "封禁该ip", f"确定封禁{label}吗"
+            reason_label, default_reason, confirm_text = "封禁原因", DEFAULT_PERMANENT_BAN_REASON, "确定封禁"
+        else:
+            title, heading = "临时封禁该ip", f"确定临时封禁{label}吗"
+            reason_label, default_reason, confirm_text = "临时封禁原因", DEFAULT_TEMP_BAN_REASON, "确定临时封禁"
+        ok, reason = self._ask_reason(title, heading, reason_label, default_reason, confirm_text)
+        if not ok:
+            return
+        payload = self.service.teacher_ban_ip(cid, reason, permanent=permanent)
+        if payload is None:
+            self._feedback("操作失败", "找不到该客户端会话。", warning=True)
+            return
+        if s.connected:
+            self.bridge.send_json(cid, payload)
+            self.bridge.close_client(cid, 1008, "ban_forever" if permanent else "temp_ban")
+        if permanent:
+            text = f"已封禁{label}，重启服务端后会自动解除。"
+        else:
+            text = f"已临时封禁{label}，本轮考试结束或开始新一轮后会自动解除。"
+        if not s.connected:
+            text += "（客户端当前离线，限制已记录）"
+        self._feedback("操作成功", text)
+        self.refresh_table()
+
+    def _action_unban_client(self, cid: str, permanent: bool) -> None:
+        s = self._resolve_action_session(cid)
+        if s is None:
+            self._feedback("操作失败", "找不到该客户端会话。", warning=True)
+            return
+        cid = s.client_id
+        label = self._session_label(s)
+        kind = self.service.teacher_unban_ip(cid, permanent=permanent)
+        if kind is None:
+            what = "封禁" if permanent else "临时封禁"
+            self._feedback("操作失败", f"{label} 当前没有被{what}。", warning=True)
+            return
+        if kind == "permanent_ban":
+            self._feedback("操作成功", f"已解除对 {label} 的封禁。")
+        else:
+            self._feedback("操作成功", f"已解除对 {label} 的临时封禁。")
+        self.refresh_table()
+
+    def _action_send_message(self, cid: str) -> None:
+        s = self._resolve_action_session(cid)
+        if s is None:
+            self._feedback("操作失败", "找不到该客户端会话。", warning=True)
+            return
+        cid = s.client_id
+        label = self._session_label(s)
+        ok, information = self._ask_message(label)
+        if not ok:
+            return
+        if not information:
+            self._feedback("发送失败", "消息内容不能为空。", warning=True)
+            return
+        if not s.connected:
+            self._feedback("发送失败", f"客户端 {label} 当前离线，消息未发送。", warning=True)
+            return
+        payload = self.service.teacher_message_payload(cid, information)
+        if payload is None:
+            self._feedback("发送失败", "消息内容不能为空。", warning=True)
+            return
+        self.bridge.send_json(cid, payload)
+        self._feedback("操作成功", "消息发送成功")
+
     # ------------------------------------------------------------------ 表格刷新
     @staticmethod
     def _session_has_attempt_progress(s: Any) -> bool:
@@ -1297,6 +1754,7 @@ class MainWindow(QMainWindow):
             or s.started_at is not None
             or s.current_index > 0
             or s.answered > 0
+            or getattr(s, "restart_pending_start", False)
         )
 
     def _visible_sessions(self) -> list[Any]:
@@ -1308,6 +1766,9 @@ class MainWindow(QMainWindow):
         """
         merged: dict[str, Any] = {}
         for s in list(self.service.sessions.values()):
+            if getattr(s, "duplicate_rejected", False) or getattr(s, "ban_kind", ""):
+                # 重复连接 / 被封禁 IP 的拒绝连接：不参与列表显示与合并
+                continue
             prev = merged.get(s.ip)
             if (
                 prev is not None
@@ -1338,11 +1799,12 @@ class MainWindow(QMainWindow):
             STATUS_FINISHED: 0,
             STATUS_TIMEOUT: 1,
             STATUS_ANSWERING: 2,
-            STATUS_WAITING: 3,
-            STATUS_CONNECTED: 4,
-            STATUS_REJECTED: 5,
-            "检测到篡改": 6,
-            STATUS_DISCONNECTED: 7,
+            "考试已停止": 3,
+            STATUS_WAITING: 4,
+            STATUS_CONNECTED: 5,
+            STATUS_REJECTED: 6,
+            "检测到篡改": 7,
+            STATUS_DISCONNECTED: 8,
         }
 
         def sort_key(item: tuple[int, Any]) -> tuple[Any, ...]:
@@ -1385,6 +1847,12 @@ class MainWindow(QMainWindow):
             progress = "—"
             score = "—"
             color = QColor("#64748b")
+        elif not running and (s.started_at is not None or s.current_index > 0):
+            # 老师已停止本轮，正在等待客户端自动提交结算（正常瞬间完成；离线/无响应会保持该状态）
+            status = "考试已停止"
+            progress = f"{s.current_index}/{total_q}" if total_q and s.current_index else "—"
+            score = "—"
+            color = QColor("#b45309")
         elif s.started_at is not None or s.current_index > 0:
             status = STATUS_ANSWERING
             progress = f"{s.current_index}/{total_q}" if total_q else "—"
@@ -1400,13 +1868,23 @@ class MainWindow(QMainWindow):
     def refresh_table(self) -> None:
         rows = self._visible_sessions()
 
-        # 正在测试人数：已连接、已点击开始答题且尚未交卷/超时结束/被拒/被篡改的客户端数（同一 IP 只算 1 人）
-        active = [s for s in rows if s.connected and not s.finished and not getattr(s, "tampered", False) and s.started_at is not None]
+        # 正在测试人数：考试进行中、已连接、已点击开始答题且尚未交卷/超时结束/被拒/被篡改的客户端数（同一 IP 只算 1 人）
+        running = self.service.state.running
+        active = [
+            s for s in rows
+            if running and s.connected and not s.finished and not getattr(s, "tampered", False)
+            and s.started_at is not None
+        ]
         self.dash_title.setText(f"正在测试人数：{len(active)} 人")
         # 在线人数按原始会话统计：同一 IP 有多个连接只算 1 人（即使列表行保留的是该 IP 上一轮已完成成绩）
         online = len({
             s.ip for s in self.service.sessions.values()
-            if s.connected and not getattr(s, "tampered", False)
+            if (
+                s.connected
+                and not getattr(s, "tampered", False)
+                and not getattr(s, "duplicate_rejected", False)
+                and not getattr(s, "ban_kind", "")
+            )
         })
         submitted = sum(1 for s in rows if s.finished)
         self.dash_sub.setText(f"在线客户端 {online} 人 · 已提交 {submitted} 人")

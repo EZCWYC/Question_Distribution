@@ -18,6 +18,7 @@ const tamperedUrl = process.argv[3];
 const studentName = process.argv[4] || "篡改同学";
 const disableCallback = process.argv[5];
 const expectedHash = process.argv[6] || "";
+const expectedWsUrl = process.argv[7] || "";
 const TAMPER_MESSAGE = "检测到客户端篡改，拒绝连接";
 const BANNED_MESSAGE = "此ip因篡改客户端被封禁";
 const BANNED_DETAIL = "请联系老师";
@@ -200,7 +201,8 @@ const RECORDER = `(() => {
   if (phase1.hello === "" || helloObj.type !== "hello") throw new Error("未上报 hello: " + phase1.hello);
   if (helloObj.name !== studentName) throw new Error("hello 应先上报考生输入的姓名: " + phase1.hello);
   if (!/^[0-9a-f]{64}$/.test(helloObj.client_hash || "")) throw new Error("hello 应同时上报 64 位十六进制哈希: " + phase1.hello);
-  log("输入姓名后才上报 hello（含姓名 + 客户端哈希）  ok");
+  if (expectedWsUrl && helloObj.ws_url !== expectedWsUrl) throw new Error("hello 应上报客户端 HTML 的 IP/端口字段 ws_url: " + phase1.hello);
+  log("输入姓名后才上报 hello（含姓名 + 客户端哈希 + IP/端口字段 ws_url）  ok");
 
   if (phase1.wsCreated !== 1 || phase1.wsSend !== 2 || phase1.wsClose !== 1) {
     throw new Error("被拒断开后不应自动重连: " + JSON.stringify(phase1.events));
@@ -314,6 +316,7 @@ const RECORDER = `(() => {
   // 篡改文件的哈希与服务端期望的原始模板哈希不同（所以阶段 1 被拒）；同一文件两次加载哈希一致
   if (expectedHash && helloObj.client_hash === expectedHash) throw new Error("篡改文件的哈希不应等于服务端期望哈希");
   if (hello2.client_hash !== helloObj.client_hash) throw new Error("两次加载同一篡改文件哈希应一致: " + helloObj.client_hash + " vs " + hello2.client_hash);
+  if (expectedWsUrl && hello2.ws_url !== expectedWsUrl) throw new Error("重新打开后 hello 的 ws_url 应保持同一 IP/端口字段: " + phase2.hello);
   log("关闭校验：同一篡改页面正常握手，未被拒绝  ok");
 
   await cdp.eval("document.getElementById('startBtn').click()");

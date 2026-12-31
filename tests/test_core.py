@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -12,9 +13,20 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.client_builder import build_client_html, client_template_path, generate_client, read_ws_url
-from app.config import DEFAULT_CONFIG, load_config, save_config
+from app.config import DEFAULT_CONFIG, DEFAULT_REASON_PRESETS, load_config, save_config
 from app.questions import QuestionFileError, explanation_question, load_questions, normalize_questions, public_question
-from app.server_core import EXAM_STOPPED, NOT_STARTED, TIME_UP, ExamService
+from app.server_core import (
+    DEFAULT_DISCONNECT_REASON,
+    DEFAULT_PERMANENT_BAN_REASON,
+    DEFAULT_SUBMIT_REASON,
+    DEFAULT_TEMP_BAN_REASON,
+    DUPLICATE_CLIENT,
+    DUPLICATE_CLIENT_CODE,
+    EXAM_STOPPED,
+    NOT_STARTED,
+    TIME_UP,
+    ExamService,
+)
 
 SAMPLE = [
     {"id": 1, "question": "以下哪个是WinUI3的命名空间?", "options": ["Microsoft.UI.Xaml", "System.Windows", "QtWidgets"], "answer": "Microsoft.UI.Xaml"},
@@ -108,6 +120,8 @@ class ConfigTests(unittest.TestCase):
         # 客户端完整性校验与篡改后禁连：默认都开启
         self.assertIs(DEFAULT_CONFIG["client_integrity_check"], True)
         self.assertIs(DEFAULT_CONFIG["block_tampered_reconnect"], True)
+        # 客户端防截屏：默认关闭，可单独开启
+        self.assertIs(DEFAULT_CONFIG["prevent_screenshot"], False)
         self.assertEqual(DEFAULT_CONFIG["display_order"], "submit_time")
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "config.json"
@@ -116,6 +130,7 @@ class ConfigTests(unittest.TestCase):
             fresh = load_config(p)
             self.assertIs(fresh["client_integrity_check"], True)
             self.assertIs(fresh["block_tampered_reconnect"], True)
+            self.assertIs(fresh["prevent_screenshot"], False)
             self.assertEqual(fresh["display_order"], "submit_time")
             # 旧配置缺少新键：默认不限
             p.write_text(json.dumps({"port": 9000, "points_per_question": 2}), encoding="utf-8")
@@ -124,12 +139,18 @@ class ConfigTests(unittest.TestCase):
             # 旧配置缺少新键：完整性校验与禁连回退为开启
             self.assertIs(old["client_integrity_check"], True)
             self.assertIs(old["block_tampered_reconnect"], True)
+            self.assertIs(old["prevent_screenshot"], False)
             self.assertEqual(old["display_order"], "submit_time")
             # 显式关闭后保存并读回 False
             save_config(p, dict(DEFAULT_CONFIG, client_integrity_check=False, block_tampered_reconnect=False))
             off = load_config(p)
             self.assertIs(off["client_integrity_check"], False)
             self.assertIs(off["block_tampered_reconnect"], False)
+            # 防截屏：开启/关闭都能保存并读回
+            save_config(p, dict(DEFAULT_CONFIG, prevent_screenshot=True))
+            self.assertIs(load_config(p)["prevent_screenshot"], True)
+            save_config(p, dict(DEFAULT_CONFIG, prevent_screenshot=False))
+            self.assertIs(load_config(p)["prevent_screenshot"], False)
             # 显示顺序：合法值保存并读回；非法值回退默认“按提交时间显示”
             save_config(p, dict(DEFAULT_CONFIG, display_order="score"))
             self.assertEqual(load_config(p)["display_order"], "score")
@@ -148,6 +169,25 @@ class ConfigTests(unittest.TestCase):
                     save_config(p, cfg)
                     loaded = load_config(p)
                     self.assertEqual((loaded["max_attempts_per_ip"], loaded["max_exam_minutes"]), (0, 0))
+
+    def test_reason_presets_default_and_persistence(self):
+        self.assertEqual(DEFAULT_CONFIG["reason_presets"], list(DEFAULT_REASON_PRESETS))
+        self.assertTrue(DEFAULT_REASON_PRESETS)
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "config.json"
+            fresh = load_config(p)
+            self.assertEqual(fresh["reason_presets"], list(DEFAULT_REASON_PRESETS))
+            # 旧配置缺少键 → 使用默认预设
+            p.write_text(json.dumps({"port": 9000}), encoding="utf-8")
+            self.assertEqual(load_config(p)["reason_presets"], list(DEFAULT_REASON_PRESETS))
+            # 自定义预设：去空白、去重、过滤非字符串/超长（200 字以上）
+            custom = ["  原因A  ", "", "原因B", "原因A", 123, "x" * 201, "原因C"]
+            save_config(p, dict(DEFAULT_CONFIG, reason_presets=custom))
+            loaded = load_config(p)
+            self.assertEqual(loaded["reason_presets"], ["原因A", "原因B", "原因C"])
+            # 非列表值回退默认
+            p.write_text(json.dumps({"reason_presets": "bad"}), encoding="utf-8")
+            self.assertEqual(load_config(p)["reason_presets"], list(DEFAULT_REASON_PRESETS))
 
 
 class ServiceTests(unittest.TestCase):
@@ -277,13 +317,127 @@ class ServiceTests(unittest.TestCase):
         # 再次停止只通知仍连接的会话；是否广播由调用方（UI）根据停止前是否 running 决定
         self.assertEqual([c for c, _ in svc.stop_exam()], ["c1"])
 
+    def test_force_submit_after_stop_settles_partial_answers(self):
+        """老师停止考试：客户端带 force=true 立刻提交已选答案（可部分作答），服务端结算成绩。"""
+        svc = ExamService()
+        svc.start_exam(SAMPLE, 5)
+        svc.client_connected("c1", "10.0.0.5")
+        svc.handle("c1", "10.0.0.5", {"type": "hello"})
+        svc.handle("c1", "10.0.0.5", {"type": "set_name", "name": "张三", "new_attempt": True})
+        svc.handle("c1", "10.0.0.5", {"type": "get_question", "index": 1})
+        svc.stop_exam()
+        self.assertFalse(svc.state.running)
+        # 停止后未带 force 的普通提交仍按“考试未开始”拒绝
+        normal = svc.handle("c1", "10.0.0.5", {"type": "submit", "answers": [{"id": 1, "answer": "a"}]})[0][1]
+        self.assertEqual(normal, {"type": "error", "message": NOT_STARTED})
+        # force=true 部分作答：q1/q3 正确、q2 未答、q99 未知（忽略）→ 2 题正确 10 分
+        res = svc.handle("c1", "10.0.0.5", {"type": "submit", "force": True, "elapsed_ms": 12345, "answers": [
+            {"id": 1, "answer": "Microsoft.UI.Xaml"}, {"id": 3, "answer": "网络层"},
+            {"id": 99, "answer": "x"}, {"id": 2, "answer": ""},
+        ]})[0][1]
+        self.assertEqual(res["type"], "result")
+        self.assertTrue(res["forced"])
+        self.assertEqual((res["correct"], res["total"], res["score"], res["elapsed_ms"]), (2, 3, 10, 12345))
+        s = svc.sessions["c1"]
+        self.assertTrue(s.finished)
+        self.assertFalse(s.timed_out)
+        self.assertEqual((s.correct, s.score, s.answered), (2, 10, 2))
+        self.assertEqual(s.answers, {1: "Microsoft.UI.Xaml", 3: "网络层"})
+        self.assertIsNotNone(s.submitted_at)
+        self.assertEqual(svc.ip_last_scores, {"10.0.0.5": 10})
+        self.assertEqual(svc.ip_last_answers, {"10.0.0.5": {1: "Microsoft.UI.Xaml", 3: "网络层"}})
+        # 重复强制提交被拒绝
+        again = svc.handle("c1", "10.0.0.5", {"type": "submit", "force": True, "answers": []})[0][1]
+        self.assertEqual(again, {"type": "error", "message": "答案已提交，请勿重复提交"})
+
+    def test_force_submit_after_stop_allows_empty_answers_zero_score(self):
+        svc = ExamService()
+        svc.start_exam(SAMPLE, 5)
+        svc.client_connected("c1", "10.0.0.5")
+        svc.handle("c1", "10.0.0.5", {"type": "hello"})
+        svc.handle("c1", "10.0.0.5", {"type": "set_name", "name": "张三", "new_attempt": True})
+        svc.stop_exam()
+        res = svc.handle("c1", "10.0.0.5", {"type": "submit", "force": True, "answers": []})[0][1]
+        self.assertEqual((res["type"], res["forced"], res["score"], res["correct"]), ("result", True, 0, 0))
+        self.assertTrue(svc.sessions["c1"].finished)
+        self.assertEqual(svc.ip_last_scores, {"10.0.0.5": 0})
+
+    def test_force_flag_while_running_or_without_attempt_is_not_a_bypass(self):
+        svc = ExamService()
+        svc.start_exam(SAMPLE, 5)
+        svc.client_connected("c1", "10.0.0.5")
+        svc.handle("c1", "10.0.0.5", {"type": "hello"})
+        svc.handle("c1", "10.0.0.5", {"type": "set_name", "name": "张三", "new_attempt": True})
+        # 考试仍在进行：force=true 也不能跳过正常提交校验（必须答满全部题目）
+        res = svc.handle("c1", "10.0.0.5", {"type": "submit", "force": True, "answers": [{"id": 1, "answer": "Microsoft.UI.Xaml"}]})[0][1]
+        self.assertEqual(res["type"], "error")
+        self.assertIn("应为 3 题", res["message"])
+        self.assertFalse(svc.sessions["c1"].finished)
+        # 未开始作答的等待会话：停止后也不能强制结算
+        svc.client_connected("c2", "10.0.0.6")
+        svc.handle("c2", "10.0.0.6", {"type": "hello"})
+        svc.stop_exam()
+        res2 = svc.handle("c2", "10.0.0.6", {"type": "submit", "force": True, "answers": []})[0][1]
+        self.assertEqual(res2["type"], "error")
+        self.assertFalse(svc.sessions["c2"].finished)
+
+    def test_duplicate_client_same_ip_rejected_while_testing(self):
+        """同一 IP 正在测试时再打开第二个客户端：自动拒绝第二个连接，且不影响第一个的进度/计次。"""
+        svc = ExamService()
+        svc.start_exam(SAMPLE, 5)
+        svc.client_connected("c1", "10.0.0.5")
+        svc.handle("c1", "10.0.0.5", {"type": "hello"})
+        svc.handle("c1", "10.0.0.5", {"type": "set_name", "name": "张三", "new_attempt": True})
+        svc.handle("c1", "10.0.0.5", {"type": "get_question", "index": 1})
+        svc.handle("c1", "10.0.0.5", {"type": "get_question", "index": 2})
+        self.assertEqual(svc.sessions["c1"].current_index, 2)
+
+        svc.client_connected("c2", "10.0.0.5")
+        s2 = svc.sessions["c2"]
+        self.assertTrue(s2.duplicate_rejected)
+        self.assertFalse(s2.attempt_counted)
+        self.assertFalse(svc.should_push(s2))
+        expected = {"type": "error", "message": DUPLICATE_CLIENT, "code": DUPLICATE_CLIENT_CODE}
+        for msg in ({"type": "get_name"}, {"type": "hello"}, {"type": "get_question", "index": 1}):
+            with self.subTest(msg=msg):
+                self.assertEqual(svc.handle("c2", "10.0.0.5", msg), [("c2", expected)])
+        # 第一个客户端进度、姓名、计次完全不受影响
+        c1 = svc.sessions["c1"]
+        self.assertEqual((c1.current_index, c1.name, c1.attempt_counted, c1.duplicate_rejected), (2, "张三", True, False))
+        self.assertEqual(svc.ip_attempts, {"10.0.0.5": 1})
+
+        # 其它 IP 不受影响
+        svc.client_connected("c3", "10.0.0.6")
+        self.assertFalse(svc.sessions["c3"].duplicate_rejected)
+        self.assertEqual(svc.handle("c3", "10.0.0.6", {"type": "hello"})[0][1]["type"], "handshake")
+
+        # 第一个客户端断开（刷新/关闭）后，同 IP 新连接可正常重连并继承进度
+        svc.client_disconnected("c1")
+        svc.client_connected("c4", "10.0.0.5")
+        self.assertFalse(svc.sessions["c4"].duplicate_rejected)
+        self.assertEqual((svc.sessions["c4"].current_index, svc.sessions["c4"].attempt_counted), (2, True))
+
+    def test_preexisting_second_tab_is_marked_duplicate_when_first_starts(self):
+        """测试开始前已打开两个同 IP 客户端：第一个开始测试时把另一个标为重复，进度行不被其覆盖。"""
+        svc = ExamService()
+        svc.start_exam(SAMPLE, 5)
+        for cid in ("c1", "c2"):
+            svc.client_connected(cid, "10.0.0.5")
+            svc.handle(cid, "10.0.0.5", {"type": "hello"})
+        self.assertFalse(svc.sessions["c2"].duplicate_rejected)  # 都还没开始测试
+        svc.handle("c1", "10.0.0.5", {"type": "set_name", "name": "张三", "new_attempt": True})
+        svc.handle("c1", "10.0.0.5", {"type": "get_question", "index": 1})
+        self.assertTrue(svc.sessions["c2"].duplicate_rejected)
+        self.assertEqual(svc.sessions["c1"].current_index, 1)
+        out = svc.handle("c2", "10.0.0.5", {"type": "get_name"})[0][1]
+        self.assertEqual(out, {"type": "error", "message": DUPLICATE_CLIENT, "code": DUPLICATE_CLIENT_CODE})
+        self.assertEqual(svc.sessions["c1"].current_index, 1)
+
     def test_ip_attempt_limit(self):
         svc = ExamService()
         svc.set_limits(max_attempts_per_ip=2)
         svc.start_exam(SAMPLE, 5)
         svc.client_connected("a1", "10.0.0.1")
-        svc.client_connected("a2", "10.0.0.1")
-        svc.client_connected("a3", "10.0.0.1")
         svc.client_connected("b1", "10.0.0.2")
 
         ack1 = svc.handle("a1", "10.0.0.1", {"type": "set_name", "name": "甲"})[0][1]
@@ -294,18 +448,24 @@ class ServiceTests(unittest.TestCase):
         svc.handle("a1", "10.0.0.1", {"type": "get_question", "index": 1})
         self.assertEqual(svc.ip_attempts["10.0.0.1"], 1)
 
-        # 同一 IP 的第 2 次（重测）允许
+        # 完成/离开第一场后，同一 IP 的第 2 次（重测）允许（同一 IP 同时只允许一个正在测试的连接）
+        svc.sessions["a1"].finished = True
+        svc.client_disconnected("a1")
+        svc.client_connected("a2", "10.0.0.1")
         ack = svc.handle("a2", "10.0.0.1", {"type": "set_name", "name": "乙"})[0][1]
         self.assertEqual((ack["type"], ack["name"]), ("name_ack", "乙"))
         self.assertEqual(svc.ip_attempts["10.0.0.1"], 2)
 
         # 同一 IP 的第 3 次被拒绝，且带 retest_limit 标记
+        svc.sessions["a2"].finished = True
+        svc.client_disconnected("a2")
+        svc.client_connected("a3", "10.0.0.1")
         for req in ({"type": "set_name", "name": "丙"}, {"type": "get_count"}, {"type": "get_question", "index": 1}):
             with self.subTest(req=req):
                 res = svc.handle("a3", "10.0.0.1", req)[0][1]
                 self.assertEqual(res["type"], "error")
                 self.assertEqual(res["code"], "retest_limit")
-                self.assertIn("重测次数", res["message"])
+                self.assertIn("本轮测试次数已用完", res["message"])
         self.assertEqual(svc.ip_attempts["10.0.0.1"], 2)
         self.assertFalse(svc.sessions["a3"].attempt_counted)
         self.assertIsNone(svc.sessions["a3"].started_at)
@@ -328,6 +488,9 @@ class ServiceTests(unittest.TestCase):
             cid = f"c{i}"
             svc.client_connected(cid, "10.0.0.9")
             self.assertEqual(svc.handle(cid, "10.0.0.9", {"type": "get_count"})[0][1]["type"], "question_count")
+            # 每场结束并断开后才开始下一场（同一 IP 同时只允许一个正在测试的连接）
+            svc.sessions[cid].finished = True
+            svc.client_disconnected(cid)
         self.assertEqual(svc.ip_attempts["10.0.0.9"], 12)
 
     def test_exam_time_limit_per_session(self):
@@ -335,14 +498,14 @@ class ServiceTests(unittest.TestCase):
         svc.set_limits(max_exam_minutes=1)
         svc.start_exam(SAMPLE, 5)
         svc.client_connected("c1", "10.0.0.1")
-        svc.client_connected("c2", "10.0.0.1")
+        svc.client_connected("c2", "10.0.0.2")
         t0 = 1000.0
         self.assertEqual(svc.handle("c1", "10.0.0.1", {"type": "set_name", "name": "甲"}, now=t0)[0][1]["type"], "name_ack")
         self.assertEqual(svc.sessions["c1"].started_at, t0)
         self.assertEqual(svc.check_timeouts(now=t0 + 59), [])
         self.assertEqual(svc.handle("c1", "10.0.0.1", {"type": "get_question", "index": 1}, now=t0 + 59)[0][1]["type"], "question")
         # 第二位考生在 t0+30 开始，单独计时
-        self.assertEqual(svc.handle("c2", "10.0.0.1", {"type": "set_name", "name": "乙"}, now=t0 + 30)[0][1]["type"], "name_ack")
+        self.assertEqual(svc.handle("c2", "10.0.0.2", {"type": "set_name", "name": "乙"}, now=t0 + 30)[0][1]["type"], "name_ack")
         self.assertEqual(svc.sessions["c1"].started_at, t0)
         self.assertEqual(svc.sessions["c2"].started_at, t0 + 30)
 
@@ -364,11 +527,11 @@ class ServiceTests(unittest.TestCase):
                          {"type": "error", "message": TIME_UP})
         self.assertEqual(svc.handle("c1", "10.0.0.1", {"type": "submit", "answers": []}, now=t0 + 61)[0][1],
                          {"type": "error", "message": TIME_UP})
-        self.assertEqual(svc.handle("c2", "10.0.0.1", {"type": "get_question", "index": 1}, now=t0 + 61)[0][1]["type"], "question")
+        self.assertEqual(svc.handle("c2", "10.0.0.2", {"type": "get_question", "index": 1}, now=t0 + 61)[0][1]["type"], "question")
         self.assertFalse(svc.sessions["c2"].finished)
 
         # 请求到达时刚好到期：直接返回时间到并标记结束
-        res = svc.handle("c2", "10.0.0.1", {"type": "get_count"}, now=t0 + 91)[0][1]
+        res = svc.handle("c2", "10.0.0.2", {"type": "get_count"}, now=t0 + 91)[0][1]
         self.assertEqual(res, {"type": "error", "message": TIME_UP})
         self.assertTrue(svc.sessions["c2"].timed_out)
 
@@ -711,6 +874,41 @@ class ServiceTests(unittest.TestCase):
             {"id": 99, "answer": "x"}, {"id": 1, "answer": 123}, "bad"]})[0][1]
         self.assertEqual((res2["items"][0]["your_answer"], res2["items"][0]["correct"]), ("", False))
 
+    def test_explanation_new_round_stop_without_start_ignores_stale_answers(self):
+        """新一轮开始后直接停止、学生未点击开始：查看解析应为（未作答），不能残留上一轮答案。"""
+        qs = [dict(SAMPLE[0], explanation="解析1"), dict(SAMPLE[1], explanation="解析2")]
+        svc = ExamService()
+        svc.set_limits(show_explanation=True)
+        svc.start_exam(qs, 5)
+        svc.client_connected("c1", "10.0.0.1")
+        svc.handle("c1", "10.0.0.1", {"type": "set_name", "name": "张三", "new_attempt": True})
+        svc.handle("c1", "10.0.0.1", {"type": "get_question", "index": 1})
+        sub = svc.handle("c1", "10.0.0.1", {"type": "submit", "answers": [
+            {"id": 1, "answer": "Microsoft.UI.Xaml"}, {"id": 2, "answer": "<p>"}]})[0][1]
+        self.assertEqual((sub["type"], sub["correct"]), ("result", 1))
+        svc.stop_exam()
+        first = svc.handle("c1", "10.0.0.1", {"type": "get_explanation", "answers": []})[0][1]
+        self.assertEqual([(it["your_answer"], it["correct"]) for it in first["items"]],
+                         [("Microsoft.UI.Xaml", True), ("<p>", False)])
+        # 老师开始新一轮后停止，学生没有点击“开始答题”；客户端本地仍残留上一轮 lastAnswers 并上报
+        svc.start_exam(qs, 5)
+        self.assertEqual(svc.ip_last_answers, {})
+        self.assertEqual(svc.sessions["c1"].answers, {})
+        svc.stop_exam()
+        stale = [
+            {"id": 1, "answer": "Microsoft.UI.Xaml"},
+            {"id": 2, "answer": "<p>"},
+        ]
+        res = svc.handle("c1", "10.0.0.1", {"type": "get_explanation", "answers": stale})[0][1]
+        self.assertEqual(res["type"], "explanation")
+        self.assertEqual([(it["your_answer"], it["correct"]) for it in res["items"]],
+                         [("", False), ("", False)])
+        # 也伪造全对答案：未参加本轮时一律不采纳
+        forged = [{"id": 1, "answer": "Microsoft.UI.Xaml"}, {"id": 2, "answer": "<a>"}]
+        res2 = svc.handle("c1", "10.0.0.1", {"type": "get_explanation", "answers": forged})[0][1]
+        self.assertEqual([(it["your_answer"], it["correct"]) for it in res2["items"]],
+                         [("", False), ("", False)])
+
     def test_explanation_when_attempts_exhausted_gates(self):
         qs = [dict(SAMPLE[0], explanation="解析1"), dict(SAMPLE[1], explanation="解析2")]
         svc = ExamService()
@@ -874,6 +1072,306 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(svc.ip_last_answers, {})
         svc.start_exam(qs, 5)
         self.assertEqual(svc.ip_last_answers, {})
+
+
+class TeacherClientActionTests(unittest.TestCase):
+    """老师右键客户端操作：断开连接 / 立即交卷 / 临时封禁 / 永久封禁 / 发送消息。"""
+
+    def setUp(self):
+        self.svc = ExamService()
+        self.svc.start_exam(SAMPLE, 5)
+        self.svc.client_connected("c1", "10.0.0.5")
+        self.svc.handle("c1", "10.0.0.5", {"type": "hello"})
+        self.svc.handle("c1", "10.0.0.5", {"type": "set_name", "name": "张三", "new_attempt": True})
+        self.svc.handle("c1", "10.0.0.5", {"type": "get_question", "index": 1})
+
+    def test_teacher_disconnect_notice_and_reconnect_restarts_with_deduction(self):
+        self.svc.set_limits(max_attempts_per_ip=5)
+        self.assertEqual(self.svc.remaining_attempts("10.0.0.5"), 4)
+        payload = self.svc.teacher_disconnect_payload("")
+        self.assertEqual(payload, {
+            "type": "server_notice",
+            "action": "disconnect",
+            "title": "老师已断开连接",
+            "reason": DEFAULT_DISCONNECT_REASON,
+            "detail": f"{DEFAULT_DISCONNECT_REASON}\n你可以点击“重新连接”重新开始测试，或联系老师。",
+        })
+        custom = self.svc.teacher_disconnect_payload(" 去隔壁教室 ")
+        self.assertEqual((custom["reason"], custom["detail"]), (
+            "去隔壁教室", "去隔壁教室\n你可以点击“重新连接”重新开始测试，或联系老师。",
+        ))
+        # 老师标记断开：原会话进度作废；重连不继承旧进度，握手时预扣 1 次并回到主界面（不自动开始计时）
+        self.svc.teacher_disconnect("c1", "去隔壁教室")
+        self.assertTrue(self.svc.sessions["c1"].kicked_by_teacher)
+        self.svc.client_disconnected("c1")
+        self.svc.client_connected("c2", "10.0.0.5")
+        s2 = self.svc.sessions["c2"]
+        self.assertFalse(s2.duplicate_rejected)
+        self.assertTrue(s2.restarted_after_disconnect)
+        self.assertEqual(s2.name, "张三")   # 重连立刻保留/恢复姓名
+        self.assertEqual((s2.current_index, s2.attempt_counted), (0, False))
+        self.assertFalse(s2.finished)
+        replies = self.svc.handle("c2", "10.0.0.5", {"type": "hello"})
+        self.assertEqual(len(replies), 1)
+        hs = replies[0][1]
+        self.assertEqual(hs["type"], "handshake")
+        self.assertTrue(hs.get("restarted"))
+        # 握手阶段已经扣除 1 次（剩余 4 → 3），但尚未开始计时/答题（不自动进入答题）
+        self.assertEqual((hs["used_attempts"], hs["remaining_attempts"]), (2, 3))
+        self.assertEqual(self.svc.ip_attempts["10.0.0.5"], 2)
+        self.assertTrue(s2.restart_pending_start)
+        self.assertFalse(s2.attempt_counted)
+        self.assertIsNone(s2.started_at)
+        self.assertIsNone(self.svc.remaining_seconds(s2, time.time()))
+        # 考生回到主界面后点击“开始答题”：启用这次已扣的次数，不重复扣次，此后才开始计时
+        ack = self.svc.handle("c2", "10.0.0.5", {"type": "set_name", "name": "张三", "new_attempt": True})[0][1]
+        self.assertEqual(ack["type"], "name_ack")
+        self.assertEqual(self.svc.ip_attempts["10.0.0.5"], 2)
+        self.assertEqual(ack["remaining_attempts"], 3)
+        self.assertFalse(s2.restart_pending_start)
+        self.assertTrue(s2.attempt_counted)
+        self.assertIsNotNone(s2.started_at)
+        self.assertFalse(s2.finished)
+        self.assertEqual(self.svc.handle("c2", "10.0.0.5", {"type": "get_count"})[0][1]["total"], len(SAMPLE))
+        q = self.svc.handle("c2", "10.0.0.5", {"type": "get_question", "index": 1})[0][1]
+        self.assertEqual((q["type"], q["index"]), ("question", 1))
+        self.assertEqual(self.svc.sessions["c2"].current_index, 1)
+        # 之后普通断线重连（非老师断开）：正常继承进度，不再 restarted/扣次数
+        self.svc.client_disconnected("c2")
+        self.svc.client_connected("c3", "10.0.0.5")
+        hs2 = self.svc.handle("c3", "10.0.0.5", {"type": "hello"})[0][1]
+        self.assertNotIn("restarted", hs2)
+        self.assertEqual((self.svc.sessions["c3"].current_index, self.svc.ip_attempts["10.0.0.5"]), (1, 2))
+
+    def test_disconnect_reconnect_with_no_attempts_left_is_denied(self):
+        svc = ExamService()
+        svc.set_limits(max_attempts_per_ip=1)
+        svc.start_exam(SAMPLE, 5)
+        svc.client_connected("c1", "10.0.0.5")
+        svc.handle("c1", "10.0.0.5", {"type": "hello"})
+        svc.handle("c1", "10.0.0.5", {"type": "set_name", "name": "张三", "new_attempt": True})
+        svc.handle("c1", "10.0.0.5", {"type": "get_question", "index": 1})
+        svc.teacher_disconnect("c1", "重新开始")
+        svc.client_disconnected("c1")
+        svc.client_connected("c2", "10.0.0.5")
+        replies = svc.handle("c2", "10.0.0.5", {"type": "hello"})
+        self.assertEqual(len(replies), 2)
+        hs = replies[0][1]
+        self.assertTrue(hs.get("restarted"))
+        self.assertEqual(hs["remaining_attempts"], 0)
+        self.assertEqual(replies[1][1]["code"], "retest_limit")
+        self.assertFalse(svc.sessions["c2"].restart_pending_start)
+        self.assertTrue(svc.sessions["c2"].rejected)
+        ack = svc.handle("c2", "10.0.0.5", {"type": "set_name", "name": "张三", "new_attempt": True})[0][1]
+        self.assertEqual(ack["code"], "retest_limit")
+        self.assertEqual(svc.ip_attempts, {"10.0.0.5": 1})
+        self.assertFalse(svc.sessions["c2"].attempt_counted)
+
+    def test_disconnect_reconnect_restores_name_after_new_round_cleared_cache(self):
+        """老师开始新一轮会清空本轮姓名缓存；老师断开后的重连仍应立即恢复考生姓名。"""
+        svc = ExamService()
+        svc.set_limits(max_attempts_per_ip=5)
+        svc.start_exam(SAMPLE, 5)
+        svc.client_connected("c1", "10.0.0.5")
+        svc.handle("c1", "10.0.0.5", {"type": "hello", "name": "张三"})
+        svc.start_exam(SAMPLE, 5)   # 新一轮：ip_names 与本轮会话姓名按原规则清空
+        self.assertEqual(svc.ip_names, {})
+        self.assertEqual(svc.sessions["c1"].name, "")
+        svc.teacher_disconnect("c1", "重新开始")
+        svc.client_disconnected("c1")
+        svc.client_connected("c2", "10.0.0.5")
+        s2 = svc.sessions["c2"]
+        self.assertEqual(s2.name, "张三")   # 新连接一建立就立即显示姓名
+        hs = svc.handle("c2", "10.0.0.5", {"type": "hello"})[0][1]
+        self.assertEqual((hs["type"], hs["name"], hs.get("restarted")), ("handshake", "张三", True))
+        # 重新打开页面先探测姓名时也直接沿用，不再追问
+        svc.client_disconnected("c2")
+        svc.client_connected("c3", "10.0.0.5")
+        # 第二次连接没有重连标记（普通连接），缓存已恢复 → 探针返回已有姓名
+        self.assertEqual(svc.handle("c3", "10.0.0.5", {"type": "get_name"})[0][1], {"type": "name_known", "name": "张三"})
+
+    def test_pending_reserved_attempt_survives_normal_reconnect(self):
+        """重连预扣后尚未点击开始就普通断线重连：继续沿用这次预扣，不重复扣次数。"""
+        svc = ExamService()
+        svc.set_limits(max_attempts_per_ip=3)
+        svc.start_exam(SAMPLE, 5)
+        svc.client_connected("c1", "10.0.0.5")
+        svc.handle("c1", "10.0.0.5", {"type": "hello", "name": "张三"})
+        svc.handle("c1", "10.0.0.5", {"type": "set_name", "name": "张三", "new_attempt": True})
+        self.assertEqual(svc.ip_attempts["10.0.0.5"], 1)
+        svc.teacher_disconnect("c1", "重新开始")
+        svc.client_disconnected("c1")
+        svc.client_connected("c2", "10.0.0.5")
+        svc.handle("c2", "10.0.0.5", {"type": "hello"})
+        self.assertEqual(svc.ip_attempts["10.0.0.5"], 2)
+        self.assertTrue(svc.sessions["c2"].restart_pending_start)
+        # 尚未点击“开始答题”时网络闪断（普通重连，非老师断开）：保持预扣状态
+        svc.client_disconnected("c2")
+        svc.client_connected("c3", "10.0.0.5")
+        s3 = svc.sessions["c3"]
+        self.assertTrue(s3.restart_pending_start)
+        self.assertEqual(s3.name, "张三")
+        hs = svc.handle("c3", "10.0.0.5", {"type": "hello"})[0][1]
+        self.assertNotIn("restarted", hs)
+        self.assertEqual((hs["used_attempts"], hs["remaining_attempts"]), (2, 1))
+        # 点击开始只启用这次已扣次数：仍是 2 次，不再变成 3 次
+        ack = svc.handle("c3", "10.0.0.5", {"type": "set_name", "name": "张三", "new_attempt": True})[0][1]
+        self.assertEqual((ack["type"], ack["remaining_attempts"]), ("name_ack", 1))
+        self.assertEqual(svc.ip_attempts["10.0.0.5"], 2)
+        self.assertTrue(s3.attempt_counted)
+        self.assertIsNotNone(s3.started_at)
+
+    def test_teacher_force_submit_settles_and_clears_remaining_attempts(self):
+        self.svc.set_limits(max_attempts_per_ip=5)
+        self.assertEqual(self.svc.remaining_attempts("10.0.0.5"), 4)
+        cmd = self.svc.teacher_force_submit("c1", "")
+        self.assertEqual(cmd, {
+            "type": "teacher_force_submit",
+            "title": "老师已要求立即交卷",
+            "reason": DEFAULT_SUBMIT_REASON,
+        })
+        self.assertTrue(self.svc.sessions["c1"].force_submit_authorized)
+        self.assertEqual(self.svc.remaining_attempts("10.0.0.5"), 0)
+        res = self.svc.handle("c1", "10.0.0.5", {
+            "type": "submit", "force": True, "elapsed_ms": 2500,
+            "answers": [{"id": 1, "answer": "Microsoft.UI.Xaml"}],
+        })[0][1]
+        self.assertEqual(res["type"], "result")
+        self.assertEqual((res["score"], res["correct"], res["forced"]), (5, 1, True))
+        self.assertEqual(res["teacher_title"], "老师已要求立即交卷")
+        self.assertEqual(
+            res["teacher_detail"],
+            DEFAULT_SUBMIT_REASON + "\n你的答卷已提交，本次成绩 5 分。请联系老师了解后续安排。",
+        )
+        self.assertFalse(self.svc.sessions["c1"].force_submit_authorized)
+        self.assertTrue(self.svc.sessions["c1"].finished)
+        self.assertEqual(self.svc.ip_last_scores, {"10.0.0.5": 5})
+        # 再次重测被拒绝（剩余次数已清空）
+        retest = self.svc.handle("c1", "10.0.0.5", {"type": "retest"})[0][1]
+        self.assertEqual(retest["code"], "retest_limit")
+        self.assertIn("本轮已不能再次测试", retest["message"])
+        self.assertEqual(self.svc.remaining_attempts("10.0.0.5"), 0)
+        # 重新连接后握手也报告剩余次数为 0
+        self.svc.client_disconnected("c1")
+        self.svc.client_connected("c2", "10.0.0.5")
+        hs = self.svc.handle("c2", "10.0.0.5", {"type": "hello"})[0][1]
+        self.assertEqual(hs["remaining_attempts"], 0)
+
+    def test_teacher_force_submit_clears_even_unlimited_attempts(self):
+        self.assertIsNone(self.svc.remaining_attempts("10.0.0.5"))
+        self.svc.teacher_force_submit("c1", "无次数限制也要清空")
+        self.assertEqual(self.svc.remaining_attempts("10.0.0.5"), 0)
+        err = self.svc.handle("c1", "10.0.0.5", {"type": "retest"})[0][1]
+        self.assertEqual(err["code"], "retest_limit")
+        self.assertIn("本轮已不能再次测试", err["message"])
+
+    def test_teacher_force_submit_authorization_only_for_target_session(self):
+        svc = self.svc
+        svc.client_connected("c2", "10.0.0.6")
+        svc.handle("c2", "10.0.0.6", {"type": "hello"})
+        svc.handle("c2", "10.0.0.6", {"type": "set_name", "name": "李四", "new_attempt": True})
+        svc.handle("c2", "10.0.0.6", {"type": "get_question", "index": 1})
+        svc.teacher_force_submit("c1", "只对 c1")
+        # 未被授权的 c2 即使 force=true 也不能跳过完整提交校验
+        res2 = svc.handle("c2", "10.0.0.6", {"type": "submit", "force": True, "answers": [{"id": 1, "answer": "Microsoft.UI.Xaml"}]})[0][1]
+        self.assertEqual(res2["type"], "error")
+        self.assertIn("应为 3 题", res2["message"])
+        self.assertFalse(svc.sessions["c2"].finished)
+        res1 = svc.handle("c1", "10.0.0.5", {"type": "submit", "force": True, "answers": []})[0][1]
+        self.assertEqual((res1["type"], res1["score"]), ("result", 0))
+
+    def test_teacher_force_submit_on_waiting_client_returns_notice_and_clears_attempts(self):
+        svc = ExamService()
+        svc.start_exam(SAMPLE, 5)
+        svc.client_connected("c2", "10.0.0.6")
+        svc.handle("c2", "10.0.0.6", {"type": "hello"})
+        payload = svc.teacher_force_submit("c2", "请先交卷")
+        self.assertEqual((payload["type"], payload["action"]), ("server_notice", "force_submit"))
+        self.assertIn("请先交卷", payload["detail"])
+        self.assertIn("你还没有开始答题", payload["detail"])
+        self.assertEqual(svc.remaining_attempts("10.0.0.6"), 0)
+
+    def test_teacher_temp_ban_until_round_end_and_permanent_ban_until_server_close(self):
+        svc = self.svc
+        temp_payload = svc.teacher_ban_ip("c1", "", permanent=False)
+        self.assertEqual((temp_payload["action"], temp_payload["title"]), ("temp_ban", "你已被暂时限制连接"))
+        self.assertEqual(temp_payload["reason"], DEFAULT_TEMP_BAN_REASON)
+        self.assertIn("本轮考试结束前无法进入答题", temp_payload["detail"])
+        self.assertIn("尝试重连", temp_payload["detail"])
+        self.assertIn("10.0.0.5", svc.ip_temp_bans)
+        svc.client_disconnected("c1")
+        svc.client_connected("c2", "10.0.0.5")
+        s2 = svc.sessions["c2"]
+        self.assertEqual((s2.ban_kind, s2.ban_reason), ("temp_ban", DEFAULT_TEMP_BAN_REASON))
+        self.assertFalse(svc.should_push(s2))
+        self.assertEqual(svc.handle("c2", "10.0.0.5", {"type": "get_name"})[0][1], temp_payload)
+        # 本轮结束（停止考试）解除临时封禁：允许重连
+        svc.stop_exam()
+        svc.client_connected("c3", "10.0.0.5")
+        self.assertEqual(svc.sessions["c3"].ban_kind, "")
+        # 永久封禁：即使 stop/start/reset 也保持到服务端关闭
+        perm_payload = svc.teacher_ban_ip("c3", " 严重违规 ", permanent=True)
+        self.assertEqual((perm_payload["action"], perm_payload["title"]), ("ban_forever", "你已被限制连接"))
+        self.assertEqual(perm_payload["reason"], "严重违规")
+        self.assertIn("请联系老师", perm_payload["detail"])
+        self.assertIn("尝试重连", perm_payload["detail"])
+        svc.start_exam(SAMPLE, 5)
+        svc.reset_exam_round()
+        svc.client_connected("c4", "10.0.0.5")
+        s4 = svc.sessions["c4"]
+        self.assertEqual((s4.ban_kind, s4.ban_reason), ("permanent_ban", "严重违规"))
+        notice = svc.handle("c4", "10.0.0.5", {"type": "get_name"})[0][1]
+        self.assertEqual((notice["action"], notice["reason"]), ("ban_forever", "严重违规"))
+        # 永久封禁默认原因
+        svc2 = ExamService()
+        svc2.start_exam(SAMPLE, 5)
+        svc2.client_connected("x", "10.9.9.9")
+        p = svc2.teacher_ban_ip("x", "", permanent=True)
+        self.assertEqual(p["reason"], DEFAULT_PERMANENT_BAN_REASON)
+        # 解除封禁：临时/永久都能解除并恢复连接
+        svc3 = ExamService()
+        svc3.start_exam(SAMPLE, 5)
+        svc3.client_connected("a", "10.8.8.8")
+        svc3.teacher_ban_ip("a", "临时", permanent=False)
+        self.assertEqual(svc3.teacher_unban_ip("a", permanent=False), "temp_ban")
+        self.assertNotIn("10.8.8.8", svc3.ip_temp_bans)
+        svc3.teacher_ban_ip("a", "永久", permanent=True)
+        self.assertIsNone(svc3.teacher_unban_ip("a", permanent=False))
+        self.assertEqual(svc3.teacher_unban_ip("a", permanent=True), "permanent_ban")
+        self.assertNotIn("10.8.8.8", svc3.ip_permanent_bans)
+        svc3.client_connected("b", "10.8.8.8")
+        self.assertEqual(svc3.sessions["b"].ban_kind, "")
+
+    def test_teacher_message_payload(self):
+        self.assertEqual(
+            self.svc.teacher_message_payload("c1", "  请认真作答  "),
+            {"type": "server_message", "information": "请认真作答"},
+        )
+        self.assertIsNone(self.svc.teacher_message_payload("c1", "   "))
+        self.assertIsNone(self.svc.teacher_message_payload("missing", "hi"))
+
+    def test_screenshot_guard_limits_payload_and_attempt_recording(self):
+        self.svc.set_limits(prevent_screenshot=True)
+        limits = self.svc.handle("c1", "10.0.0.5", {"type": "get_limits"})[0][1]
+        self.assertTrue(limits["prevent_screenshot"])
+        s = self.svc.sessions["c1"]
+        self.assertEqual((s.screenshot_attempts, s.last_screenshot_method), (0, ""))
+        # 客户端触发防截屏上报：只记录，不返回回复、不影响作答
+        self.assertEqual(
+            self.svc.handle("c1", "10.0.0.5", {"type": "screenshot_attempt", "method": "PrintScreen"}),
+            [],
+        )
+        self.assertEqual((s.screenshot_attempts, s.last_screenshot_method), (1, "PrintScreen"))
+        self.svc.handle("c1", "10.0.0.5", {"type": "screenshot_attempt", "method": "Win+Shift+S"})
+        self.assertEqual((s.screenshot_attempts, s.last_screenshot_method), (2, "Win+Shift+S"))
+        # 空/非法 method 用自然占位
+        self.svc.handle("c1", "10.0.0.5", {"type": "screenshot_attempt", "method": "   "})
+        self.assertEqual((s.screenshot_attempts, s.last_screenshot_method), (3, "截屏操作"))
+        # 关闭防截屏：不再记录
+        self.svc.set_limits(prevent_screenshot=False)
+        self.assertFalse(self.svc.handle("c1", "10.0.0.5", {"type": "get_limits"})[0][1]["prevent_screenshot"])
+        self.svc.handle("c1", "10.0.0.5", {"type": "screenshot_attempt", "method": "PrintScreen"})
+        self.assertEqual((s.screenshot_attempts, s.last_screenshot_method), (3, "截屏操作"))
 
 
 class ExplanationBeforeExamTests(unittest.TestCase):
@@ -1060,6 +1558,15 @@ class ClientBuilderTests(unittest.TestCase):
             self.assertIn("prompt(\"你的名字是？\"", html)
             self.assertIn("测试结束", html)
             self.assertIn("提交答案", html)
+            self.assertIn("function submitOnStop()", html)
+            self.assertIn("force: true", html)
+            self.assertIn("老师已停止考试，已自动交卷", html)
+            self.assertIn('if (msg.code === "duplicate_client")', html)
+            self.assertIn('var DUPLICATE_TITLE = "检测到重复连接";', html)
+            self.assertIn("function showDuplicateOverlay()", html)
+            self.assertIn("function showServerNoticeOverlay(", html)
+            self.assertIn('case "teacher_force_submit":', html)
+            self.assertIn('window.alert("来自服务端的消息:" + (msg.information || ""));', html)
             self.assertIn('type: "get_count"', html)
             self.assertIn('type: "get_question"', html)
             self.assertNotIn("CDN", html.replace("CDN", "", 0))

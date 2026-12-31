@@ -22,6 +22,12 @@ CLIENT_TAMPERED_CODE = "client_tampered"
 IP_TAMPER_BANNED = "此ip因篡改客户端被封禁"
 IP_TAMPER_BANNED_DETAIL = "请联系老师"
 IP_TAMPER_BANNED_CODE = "ip_tamper_banned"
+DUPLICATE_CLIENT = "同一 IP 已有客户端正在测试，请关闭其他客户端后再连接"
+DUPLICATE_CLIENT_CODE = "duplicate_client"
+DEFAULT_DISCONNECT_REASON = "老师需要暂时中断你的测试"
+DEFAULT_SUBMIT_REASON = "老师要求提前交卷"
+DEFAULT_TEMP_BAN_REASON = "老师需要调整测试安排"
+DEFAULT_PERMANENT_BAN_REASON = "老师需要与你沟通"
 
 
 @dataclass
@@ -43,6 +49,17 @@ class ClientSession:
     rejected: bool = False          # 是否因为超过该 IP 的重测次数而被拒绝
     tampered: bool = False          # 是否因客户端哈希校验不通过（篡改）被拒绝并断开
     verified: bool = False          # 是否已通过 hello 的客户端哈希校验（仅在服务端启用校验时有意义）
+    duplicate_rejected: bool = False  # 同一 IP 已有客户端正在测试：第二个连接被自动拒绝（不显示/不统计/不推送）
+    kicked_by_teacher: bool = False     # 被老师右键“断开连接”：重连时应扣 1 次并重新开始
+    restarted_after_disconnect: bool = False  # 新连接承接“断开连接后重连”：握手时通知客户端重新开始
+    restart_pending_start: bool = False  # 重连时已预先扣除 1 次测试次数，等待考生点击“开始答题”后开始计时
+    ban_kind: str = ""              # 该连接来自被封禁 IP："temp_ban"/"permanent_ban"（只收封禁提示后断开）
+    ban_reason: str = ""            # 该 IP 被封禁的原因
+    force_submit_authorized: bool = False  # 老师要求立即交卷：允许该会话强制提交部分/空答案
+    teacher_action_title: str = ""   # 老师强制交卷时客户端提示层标题
+    teacher_action_reason: str = ""  # 老师强制交卷的原因
+    screenshot_attempts: int = 0    # 开启防截屏时，考生端触发截屏保护的次数（仅记录，不参与判分）
+    last_screenshot_method: str = ""  # 最近一次触发防截屏的方式（用于老师端状态提示）
     order: list[int] = field(default_factory=list)  # 该考生本轮题目顺序（state.questions 下标）
     answers: dict[Any, str] = field(default_factory=dict)  # 本轮提交的答案：题目 id -> 考生所选
 
@@ -90,6 +107,7 @@ class ExamState:
     show_explanation_when_attempts_exhausted: bool = False  # 次数用完后是否允许查看解析
     verify_integrity: bool = True   # 是否开启客户端完整性校验（校验 hello 中的客户端哈希）
     block_tampered_reconnect: bool = True  # 检测到篡改后本轮考试禁止该 IP 再次连接
+    prevent_screenshot: bool = False  # 是否开启客户端防截屏（服务端开关，实时推送给在线客户端）
 
     @property
     def total(self) -> int:
@@ -115,14 +133,16 @@ class ExamService:
         points_per_question: int = 1,
         on_sessions_changed: Callable[[], None] | None = None,
         expected_client_hash: str | None = None,
+        expected_hash_provider: Callable[[str], str | None] | None = None,
     ) -> None:
         self.state = ExamState(
             questions=list(questions or []),
             points_per_question=points_per_question,
         )
-        # 期望的客户端哈希（去掉服务器地址字段后的规范化 HTML 的 SHA-256）。
-        # 为 None 时不校验（仅用于不涉及传输层的单元测试）；实际服务端由 MainWindow 传入。
+        # 期望的客户端哈希：静态值仅用于单元测试；实际服务端由 MainWindow 传入
+        # expected_hash_provider（按客户端上报的 ws_url 用模板现算哈希，包含 IP/端口字段）。
         self.expected_client_hash = expected_client_hash.strip().lower() if isinstance(expected_client_hash, str) and expected_client_hash.strip() else None
+        self.expected_hash_provider = expected_hash_provider
         self.sessions: dict[str, ClientSession] = {}
         self._on_sessions_changed = on_sessions_changed
         # 本轮考试各 IP 已开始的测试次数；start_exam() 开启新一轮时清空
@@ -131,6 +151,9 @@ class ExamService:
         self.ip_tamper_blocked: set[str] = set()
         # 本轮考试各 IP 最后一次填写的姓名：同一场考试不再重复输入姓名
         self.ip_names: dict[str, str] = {}
+        # 本次服务端运行期间各 IP 最近一次填写的姓名：开始新一轮清空 ip_names 后仍保留，
+        # 仅用于老师“断开连接”后的重连立即恢复姓名显示，不改变新一轮新客户端需要输入姓名的规则。
+        self.ip_known_names: dict[str, str] = {}
         # 本次服务端运行期间各 IP 最近一次已完成的测试得分（交卷或超时结算时记录，重开客户端后回显“上一轮得分”）。
         # 只保存在内存中，不写磁盘：服务端重启后即清空，不会再显示重启前的上一轮得分；
         # 老师开始新一轮（start_exam）时同样清空。
@@ -140,6 +163,14 @@ class ExamService:
         self.ip_last_answers: dict[str, dict[Any, str]] = {}
         # 教师结束考试时冻结的各 IP 本轮题序（下标列表）；新开一轮或重新加载时清空
         self._frozen_orders: dict[str, list[int]] = {}
+        # 老师右键“临时封禁该ip”：到本轮考试结束（停止/重开/重置）前禁止该 IP 连接
+        self.ip_temp_bans: dict[str, str] = {}
+        # 老师右键“封禁该ip”：直到服务端进程关闭前一直禁止该 IP 连接（不随轮次/重置清除）
+        self.ip_permanent_bans: dict[str, str] = {}
+        # 老师右键“立即交卷”：该 IP 本轮剩余测试次数被清空（即使原本不限次数也不能再测）
+        self.ip_retest_cleared: set[str] = set()
+        # 老师右键“断开连接”后的 IP：下次重连时扣 1 次测试次数并从头重新开始
+        self.ip_reconnect_restart: set[str] = set()
 
     # ---------- 状态变更（UI 调用） ----------
 
@@ -162,6 +193,7 @@ class ExamService:
         show_explanation_when_attempts_exhausted: bool | None = None,
         verify_integrity: bool | None = None,
         block_tampered_reconnect: bool | None = None,
+        prevent_screenshot: bool | None = None,
     ) -> None:
         """更新限制配置；0 表示不限。"""
         if max_attempts_per_ip is not None:
@@ -180,10 +212,31 @@ class ExamService:
             self.state.verify_integrity = bool(verify_integrity)
         if block_tampered_reconnect is not None:
             self.state.block_tampered_reconnect = bool(block_tampered_reconnect)
+        if prevent_screenshot is not None:
+            self.state.prevent_screenshot = bool(prevent_screenshot)
 
     def verify_active(self) -> bool:
         """当前是否真正执行完整性校验：设置开启且服务端持有期望哈希。"""
-        return bool(self.state.verify_integrity and self.expected_client_hash is not None)
+        return bool(
+            self.state.verify_integrity
+            and (self.expected_client_hash is not None or self.expected_hash_provider is not None)
+        )
+
+    def _expected_client_hash_for(self, message: dict[str, Any]) -> str | None:
+        """取本次 hello 的期望哈希：静态测试模式直接用固定值；生产模式按 ws_url 现算。"""
+        if self.expected_hash_provider is None:
+            return self.expected_client_hash
+        raw = message.get("ws_url")
+        if raw is None:
+            ws_url = ""
+        elif isinstance(raw, str):
+            ws_url = raw.strip()
+        else:
+            return None
+        if ws_url and (not ws_url.startswith("ws://") or len(ws_url) > 300):
+            return None
+        expected = self.expected_hash_provider(ws_url)
+        return expected.strip().lower() if isinstance(expected, str) and expected.strip() else None
 
     def should_push(self, s: ClientSession) -> bool:
         """是否允许向该会话主动推送考试通知/限制载荷。
@@ -192,11 +245,41 @@ class ExamService:
           不再发送剩余次数、题序解析、上一轮得分等无用数据；
         - 开启完整性校验时，尚未通过 hello 校验的会话（仅姓名探测/未完成握手）也不接收。
         """
-        if not s.connected or getattr(s, "tampered", False):
+        if (
+            not s.connected
+            or getattr(s, "tampered", False)
+            or getattr(s, "duplicate_rejected", False)
+            or getattr(s, "ban_kind", "")
+        ):
             return False
         if self.verify_active() and not s.verified:
             return False
         return True
+
+    def active_testing_session(self, ip: str, exclude_client_id: str | None = None) -> ClientSession | None:
+        """该 IP 当前是否已有正在测试（进行中、已开始作答且仍在线）的会话。
+
+        用于同一 IP 只允许一个客户端同时测试：在测试过程中再打开第二个客户端时自动拒绝新连接；
+        已交卷/超时/被拒/被篡改或已断开（刷新重连）的旧会话不算占用。
+        """
+        if not self.state.running:
+            return None
+        for other in self.sessions.values():
+            if other.ip != ip or other.client_id == exclude_client_id:
+                continue
+            if (
+                getattr(other, "duplicate_rejected", False)
+                or getattr(other, "ban_kind", "")
+                or getattr(other, "kicked_by_teacher", False)
+            ):
+                continue
+            if not other.connected:
+                continue
+            if other.finished or other.rejected or other.timed_out or getattr(other, "tampered", False):
+                continue
+            if other.attempt_counted and other.started_at is not None:
+                return other
+        return None
 
     def reset_exam_round(self) -> None:
         """重置本轮“已开始/已结束”状态（切换题库、重启监听时调用）。
@@ -210,6 +293,10 @@ class ExamService:
         # 切换题库 / 重启监听（界面“应用并重启监听”）同样算重置本轮：上一轮得分不再显示
         self.ip_last_scores.clear()
         self.ip_last_answers.clear()
+        # 重置本轮：临时封禁与“立即交卷清空剩余次数”失效；永久封禁保持到服务端关闭
+        self.ip_temp_bans.clear()
+        self.ip_retest_cleared.clear()
+        self.ip_reconnect_restart.clear()
 
     def start_exam(self, questions: list[dict[str, Any]], points_per_question: int) -> None:
         """开始一场新考试：清空上一轮成绩与进度，状态置为进行中。"""
@@ -224,6 +311,10 @@ class ExamService:
         self.ip_names.clear()
         self.ip_last_scores.clear()
         self.ip_last_answers.clear()
+        # 新一轮开始：临时封禁与“立即交卷清空剩余次数”清除；永久封禁（ip_permanent_bans）不清除
+        self.ip_temp_bans.clear()
+        self.ip_retest_cleared.clear()
+        self.ip_reconnect_restart.clear()
         for s in self.sessions.values():
             s.name = ""
             s.finished = False
@@ -239,12 +330,19 @@ class ExamService:
             s.rejected = False
             s.order = []
             s.answers = {}
+            s.restart_pending_start = False
+            s.force_submit_authorized = False
+            s.teacher_action_title = ""
+            s.teacher_action_reason = ""
         self._changed()
 
     def stop_exam(self) -> list[tuple[str, dict[str, Any]]]:
         """结束考试：停止下发题目，并返回要主动推送给所有已连接客户端的通知。"""
         was_running = self.state.running
         self.state.running = False
+        # 本轮考试结束：临时封禁到期解除（永久封禁仍保持到服务端关闭）
+        self.ip_temp_bans.clear()
+        self.ip_reconnect_restart.clear()
         if was_running:
             # 冻结本轮题序：结束后查看解析按考生本轮实际拿到的顺序下发；
             # 结束后的刷新/重连沿用同一顺序（而不是每次重新随机），但不会带上未作答者的新题序。
@@ -281,6 +379,40 @@ class ExamService:
     # ---------- 连接生命周期 ----------
 
     def client_connected(self, client_id: str, ip: str) -> None:
+        # IP 封禁优先：被封禁的 IP 新连接只接收封禁提示，不进入列表/统计/广播
+        if ip in self.ip_permanent_bans:
+            self.sessions[client_id] = ClientSession(
+                client_id=client_id, ip=ip, ban_kind="permanent_ban", ban_reason=self.ip_permanent_bans[ip],
+            )
+            self._changed()
+            return
+        if ip in self.ip_temp_bans:
+            self.sessions[client_id] = ClientSession(
+                client_id=client_id, ip=ip, ban_kind="temp_ban", ban_reason=self.ip_temp_bans[ip],
+            )
+            self._changed()
+            return
+        restart_after_kick = ip in self.ip_reconnect_restart
+        if restart_after_kick:
+            self.ip_reconnect_restart.discard(ip)
+        # 同一 IP 正在测试时再打开第二个客户端：自动拒绝该连接（不继承进度、不参与列表/统计/广播）
+        if self.active_testing_session(ip, exclude_client_id=client_id) is not None:
+            self.sessions[client_id] = ClientSession(client_id=client_id, ip=ip, duplicate_rejected=True)
+            self._changed()
+            return
+        if restart_after_kick:
+            # 老师“断开连接”后的重连：不从旧会话继承任何进度；握手时由 hello 的 restarted 分支
+            # 预先扣除 1 次测试次数，客户端回到主界面（不自动进入答题），点击“开始答题”后开始新的作答。
+            # 若次数已用完则握手后紧跟 retest_limit 错误，客户端停留在欢迎页无法开始。
+            kick_name = self.ip_names.get(ip, "") or self.ip_known_names.get(ip, "")
+            if kick_name:
+                # 恢复本轮姓名缓存：客户端重连（包括重新打开页面）时无需再次输入姓名
+                self.ip_names[ip] = kick_name
+            self.sessions[client_id] = ClientSession(
+                client_id=client_id, ip=ip, name=kick_name, restarted_after_disconnect=True,
+            )
+            self._changed()
+            return
         # 同一 IP 在同一场考试内已经填过姓名，新连接直接沿用，避免重复输入
         session = ClientSession(client_id=client_id, ip=ip, name=self.ip_names.get(ip, ""))
         # 同一 IP 的旧连接已断开（刷新页面/断线重连）：仅当旧会话仍在答题时继承进度，
@@ -294,6 +426,9 @@ class ExamService:
                 and not other.finished
                 and not other.tampered      # 被拒的篡改会话不继承任何状态，也不把计次传给重连的客户端
                 and not other.rejected      # 次数用完被拒的会话同样不继承
+                and not getattr(other, "duplicate_rejected", False)
+                and not getattr(other, "ban_kind", "")
+                and not getattr(other, "kicked_by_teacher", False)
             ):
                 prev = other
         if prev is not None and self.state.running:
@@ -308,6 +443,8 @@ class ExamService:
             session.timed_out = prev.timed_out
             session.submitted_at = prev.submitted_at
             session.elapsed_ms = prev.elapsed_ms
+            # 重连时已预扣次数、尚未点击“开始答题”的会话：普通重连（如封禁解除/网络闪断）继续沿用这次预扣
+            session.restart_pending_start = getattr(prev, "restart_pending_start", False)
         self.sessions[client_id] = session
         self._changed()
 
@@ -382,6 +519,7 @@ class ExamService:
         s.elapsed_ms = 0
         s.order = []
         s.answers = {}
+        s.restart_pending_start = False
 
     def _reject_tampered(self, s: ClientSession) -> dict[str, Any]:
         """判定篡改：清空会话状态并返回拒绝错误；开启“禁止再次连接”时把该 IP 记入本轮封锁名单。"""
@@ -395,8 +533,26 @@ class ExamService:
         # 防御：启用校验时，未通过 hello 哈希校验（或已被判篡改）的会话绝不能计次/开始计时
         if self.verify_active() and (s.tampered or not s.verified):
             return self._reject_tampered(s)
+        if getattr(s, "restart_pending_start", False) and self.state.running and not s.finished:
+            # 老师断开重连时已预先扣过 1 次：考生点击“开始答题”只是启用这次已扣的次数，不再重复扣次
+            s.restart_pending_start = False
+            s.attempt_counted = True
+            s.rejected = False
+            s.started_at = now
+            s.timed_out = False
+            self._new_order(s)
+            self._mark_duplicate_sessions(s)
+            return None
         if s.attempt_counted:
             return None
+        if s.ip in self.ip_retest_cleared:
+            # 老师已对该客户端执行“立即交卷”并清空本轮剩余测试次数
+            s.rejected = True
+            s.attempt_counted = False
+            s.started_at = None
+            s.timed_out = False
+            s.elapsed_ms = 0
+            return self._error("本轮已不能再次测试，请等待老师重新开始考试。", "retest_limit")
         limit = self.state.max_attempts_per_ip
         used = self.ip_attempts.get(s.ip, 0)
         if limit > 0 and used >= limit:
@@ -414,12 +570,71 @@ class ExamService:
         s.timed_out = False
         # 每次新开始一次测试都重新生成题目顺序（打乱模式下每人、每次都不一样）
         self._new_order(s)
+        self._mark_duplicate_sessions(s)
+        return None
+
+    def _mark_duplicate_sessions(self, s: ClientSession) -> None:
+        """同一 IP 只允许一个正在测试的客户端：把该 IP 其他仍在线的空闲会话标记为重复连接。
+
+        避免它们覆盖正在测试会话的进度/状态显示（它们再发送请求时会被拒绝并断开）。
+        """
+        # 同一 IP 只允许一个正在测试的客户端：把同 IP 其他仍在线的空闲会话标记为重复连接，
+        # 避免它们覆盖正在测试会话的进度/状态显示（它们再发送请求时会被拒绝并断开）。
+        for other in self.sessions.values():
+            if other.ip != s.ip or other.client_id == s.client_id:
+                continue
+            if getattr(other, "duplicate_rejected", False):
+                continue
+            if (
+                other.connected
+                and not other.finished
+                and not other.rejected
+                and not other.timed_out
+                and not getattr(other, "tampered", False)
+            ):
+                other.duplicate_rejected = True
+
+    def _reserve_restart_attempt(self, s: ClientSession) -> dict[str, Any] | None:
+        """老师断开后的重连：立刻预先扣除 1 次测试次数（回到主界面，等考生点击“开始答题”才计时）。
+
+        扣除成功返回 None（设置 s.restart_pending_start）；次数已用完/被立即交卷清空则返回错误载荷。
+        重连时不启动计时器、不生成题序，学生仍在欢迎页；点击“开始答题”时由 _count_attempt 启用这次已扣的次数。
+        """
+        if not self.state.running:
+            return None
+        if self.verify_active() and (s.tampered or not s.verified):
+            return self._reject_tampered(s)
+        if s.rejected:
+            return self._retest_limit_error()
+        if s.ip in self.ip_retest_cleared:
+            s.rejected = True
+            s.attempt_counted = False
+            s.started_at = None
+            s.timed_out = False
+            s.elapsed_ms = 0
+            return self._error("本轮已不能再次测试，请等待老师重新开始考试。", "retest_limit")
+        limit = self.state.max_attempts_per_ip
+        used = self.ip_attempts.get(s.ip, 0)
+        if limit > 0 and used >= limit:
+            s.rejected = True
+            s.attempt_counted = False
+            s.started_at = None
+            s.timed_out = False
+            s.elapsed_ms = 0
+            return self._retest_limit_error()
+        self.ip_attempts[s.ip] = used + 1
+        s.restart_pending_start = True
+        s.rejected = False
+        s.finished = False
+        s.timed_out = False
         return None
 
     # ---------- 次数与剩余时间 ----------
 
     def remaining_attempts(self, ip: str) -> int | None:
         """该 IP 在本场考试中还可开始的次数；None 表示不限制。"""
+        if ip in self.ip_retest_cleared:
+            return 0
         limit = self.state.max_attempts_per_ip
         if limit <= 0:
             return None
@@ -467,6 +682,7 @@ class ExamService:
             "running": self.state.running,
             "show_explanation": self.state.show_explanation,
             "show_explanation_when_attempts_exhausted": self.state.show_explanation_when_attempts_exhausted,
+            "prevent_screenshot": self.state.prevent_screenshot,
             "explanation_available": self._explanation_allowed(s),
             # 该 IP 本轮最近一次已完成测试（交卷/超时）的得分；尚未完成过任何测试时为 null。
             # 随握手及各限制载荷下发，客户端刷新/重新打开后仍能显示“上一轮得分”。
@@ -527,8 +743,27 @@ class ExamService:
         now = time.time() if now is None else float(now)
         s = self.sessions.get(client_id)
         if s is None:
-            s = ClientSession(client_id=client_id, ip=ip)
+            if ip in self.ip_permanent_bans:
+                s = ClientSession(client_id=client_id, ip=ip, ban_kind="permanent_ban", ban_reason=self.ip_permanent_bans[ip])
+            elif ip in self.ip_temp_bans:
+                s = ClientSession(client_id=client_id, ip=ip, ban_kind="temp_ban", ban_reason=self.ip_temp_bans[ip])
+            else:
+                s = ClientSession(
+                    client_id=client_id,
+                    ip=ip,
+                    duplicate_rejected=self.active_testing_session(ip) is not None,
+                )
             self.sessions[client_id] = s
+        if getattr(s, "ban_kind", ""):
+            return [(client_id, self.ban_notice_for_session(s))]
+        if getattr(s, "duplicate_rejected", False):
+            return [(client_id, self._duplicate_client_error())]
+        # 同一 IP 已有另一个正在测试的会话（例如测试开始前就打开了两个标签页）：
+        # 当前会话按重复连接拒绝，避免覆盖正在测试的进度显示。
+        if self.active_testing_session(ip, exclude_client_id=client_id) is not None:
+            s.duplicate_rejected = True
+            self._changed()
+            return [(client_id, self._duplicate_client_error())]
 
         if not isinstance(message, dict):
             return [(client_id, self._error("消息格式错误：需要 JSON 对象"))]
@@ -565,6 +800,7 @@ class ExamService:
                 if entered:
                     s.name = entered
                     self.ip_names[s.ip] = entered
+                    self.ip_known_names[s.ip] = entered
             if s.tampered:
                 # 已被判定篡改并拒绝的会话：即使之后关闭校验、补发 hello/正确哈希也不恢复
                 return [(client_id, self._reject_tampered(s))]
@@ -577,8 +813,9 @@ class ExamService:
                     return [(client_id, self._tamper_banned_error())]
                 supplied = message.get("client_hash")
                 supplied = supplied.strip().lower() if isinstance(supplied, str) else ""
+                expected = self._expected_client_hash_for(message)
                 # hmac.compare_digest：常量时间比较，避免计时侧信道
-                if not supplied or not hmac.compare_digest(supplied, self.expected_client_hash):
+                if not supplied or not expected or not hmac.compare_digest(supplied, expected):
                     # 哈希不对：标记为篡改并拒绝；调用方（MainWindow）收到 code=client_tampered 后断开连接
                     err = self._reject_tampered(s)
                     self._changed()
@@ -590,11 +827,19 @@ class ExamService:
                 # 以便老师之后重新开启校验时已连接的原版客户端不被误判。
                 supplied = message.get("client_hash")
                 supplied = supplied.strip().lower() if isinstance(supplied, str) else ""
-                if supplied and hmac.compare_digest(supplied, self.expected_client_hash):
+                expected = self._expected_client_hash_for(message)
+                if supplied and expected and hmac.compare_digest(supplied, expected):
                     if not s.tampered:
                         s.verified = True
             # 姓名随 hello 保存后立即通知后端刷新列表：考生输入完姓名（无需点击“开始答题”）就能看到
             self._changed()
+            restarted_after_disconnect = bool(getattr(s, "restarted_after_disconnect", False))
+            restart_error: dict[str, Any] | None = None
+            if restarted_after_disconnect:
+                s.restarted_after_disconnect = False
+                # 老师断开后的重连：此处在握手阶段预先扣除 1 次测试次数（回到主界面，点击“开始答题”再计时）
+                restart_error = self._reserve_restart_attempt(s)
+                self._changed()
             payload: dict[str, Any] = {
                 "type": "handshake",
                 "message": "握手成功",
@@ -602,8 +847,13 @@ class ExamService:
                 # 同一 IP 在本场考试内已填过姓名时直接下发，客户端无需再次询问
                 "name": s.name,
             }
+            if restarted_after_disconnect:
+                payload["restarted"] = True
             payload.update(self._limits_payload(s, now))
-            return [(client_id, payload)]
+            replies: list[tuple[str, dict[str, Any]]] = [(client_id, payload)]
+            if restart_error is not None:
+                replies.append((client_id, restart_error))
+            return replies
 
         if mtype == "ping":
             return [(client_id, {"type": "pong"})]
@@ -611,26 +861,47 @@ class ExamService:
         if mtype == "get_limits":
             return [(client_id, self._limits_message(s, now))]
 
+        if mtype == "screenshot_attempt":
+            # 客户端开启防截屏后触发截屏保护（截屏快捷键/失焦遮罩）时上报；只记录不拒绝，供老师状态栏提示
+            if self.state.prevent_screenshot:
+                s.screenshot_attempts += 1
+                raw_method = message.get("method")
+                s.last_screenshot_method = (
+                    raw_method.strip()[:40] if isinstance(raw_method, str) and raw_method.strip() else "截屏操作"
+                )
+                self._changed()
+            return []
+
         if mtype == "retest":
             return [(client_id, self._retest(s, now))]
 
         if mtype == "get_explanation":
             return [(client_id, self._explanation(s, message))]
 
+        # 老师点击“停止考试”后的强制交卷：考试已停止且 has_started 时，客户端可带 force=true
+        # 立刻提交已选答案（允许部分作答，未答按错计），由服务端结算成绩。
+        force_stopped_submit = (
+            mtype == "submit"
+            and message.get("force") is True
+            and self.state.has_started
+            and not self.state.running
+        )
+
         # 超时拦截：已超时会话的后续请求统一返回时间到；刚超时的会话立即标记并提示
         if mtype in ("get_count", "get_question", "submit"):
-            if not self.state.running:
+            if not self.state.running and not force_stopped_submit:
                 return [(client_id, self._error(NOT_STARTED))]
-            if s.rejected:
-                # 已被判定次数用完的会话：不再进入题目流程
-                return [(client_id, self._retest_limit_error())]
-            if s.timed_out:
-                return [(client_id, self._error(TIME_UP))]
-            expired = self._expire_if_needed(s, now)
-            if expired is not None:
-                self._changed()
-                return [(client_id, self._error(TIME_UP))]
-            # started_at 为 None 时由 _count_attempt 负责计数与设置开始时刻
+            if not force_stopped_submit:
+                if s.rejected:
+                    # 已被判定次数用完的会话：不再进入题目流程
+                    return [(client_id, self._retest_limit_error())]
+                if s.timed_out:
+                    return [(client_id, self._error(TIME_UP))]
+                expired = self._expire_if_needed(s, now)
+                if expired is not None:
+                    self._changed()
+                    return [(client_id, self._error(TIME_UP))]
+                # started_at 为 None 时由 _count_attempt 负责计数与设置开始时刻
 
         if mtype == "get_count":
             return [(client_id, self._get_count(s, now))]
@@ -688,10 +959,139 @@ class ExamService:
             "code": IP_TAMPER_BANNED_CODE,
         }
 
+    def _duplicate_client_error(self) -> dict[str, Any]:
+        """同一 IP 已有客户端正在测试：拒绝第二个客户端连接（客户端据此显示提示并停止重连）。"""
+        return self._error(DUPLICATE_CLIENT, DUPLICATE_CLIENT_CODE)
+
+    # ---------- 老师右键客户端操作：断开 / 立即交卷 / 临时封禁 / 永久封禁 / 发送消息 ----------
+
+    def _ban_notice_payload(self, action: str, reason: str) -> dict[str, Any]:
+        if action == "permanent_ban":
+            return {
+                "type": "server_notice",
+                "action": "ban_forever",
+                "title": "你已被限制连接",
+                "reason": reason,
+                "detail": f"{reason}\n请联系老师。如果老师已经解除限制，可以点击“尝试重连”。",
+            }
+        return {
+            "type": "server_notice",
+            "action": "temp_ban",
+            "title": "你已被暂时限制连接",
+            "reason": reason,
+            "detail": f"{reason}\n本轮考试结束前无法进入答题。如果老师已经解除限制，可以点击“尝试重连”。",
+        }
+
+    def ban_notice_for_session(self, s: ClientSession) -> dict[str, Any]:
+        """被封禁 IP 的连接被拒绝时下发的提示（客户端显示封禁界面后停止重连）。"""
+        action = "permanent_ban" if getattr(s, "ban_kind", "") == "permanent_ban" else "temp_ban"
+        reason = getattr(s, "ban_reason", "") or (
+            DEFAULT_PERMANENT_BAN_REASON if action == "permanent_ban" else DEFAULT_TEMP_BAN_REASON
+        )
+        return self._ban_notice_payload(action, reason)
+
+    def teacher_disconnect_payload(self, reason: str = "") -> dict[str, Any]:
+        """老师右键“断开连接”：返回给客户端的提示（调用方随后断开该连接）。"""
+        clean = reason.strip() if isinstance(reason, str) else ""
+        clean = clean or DEFAULT_DISCONNECT_REASON
+        return {
+            "type": "server_notice",
+            "action": "disconnect",
+            "title": "老师已断开连接",
+            "reason": clean,
+            "detail": f"{clean}\n你可以点击“重新连接”重新开始测试，或联系老师。",
+        }
+
+    def teacher_disconnect(self, client_id: str, reason: str = "") -> dict[str, Any] | None:
+        """老师右键“断开连接”：标记该会话/IP，之后该 IP 重连时扣 1 次并重新开始测试。"""
+        s = self.sessions.get(client_id)
+        if s is None:
+            return None
+        if s.name:
+            self.ip_known_names[s.ip] = s.name
+        s.kicked_by_teacher = True
+        self.ip_reconnect_restart.add(s.ip)
+        self._changed()
+        return self.teacher_disconnect_payload(reason)
+
+    def teacher_force_submit(self, client_id: str, reason: str = "") -> dict[str, Any] | None:
+        """老师右键“立即交卷”：清空该 IP 本轮剩余测试次数，并要求客户端立刻提交答案结算。
+
+        正在作答的在线会话会收到 teacher_force_submit 指令，客户端随即便携 force=true 提交已选答案；
+        服务端在 _submit 中结算并把结果与提示交给客户端显示。
+        """
+        s = self.sessions.get(client_id)
+        if s is None:
+            return None
+        clean = reason.strip() if isinstance(reason, str) else ""
+        clean = clean or DEFAULT_SUBMIT_REASON
+        self.ip_retest_cleared.add(s.ip)
+        title = "老师已要求立即交卷"
+        if (
+            s.connected
+            and s.attempt_counted
+            and s.started_at is not None
+            and not s.finished
+            and not s.rejected
+            and not getattr(s, "tampered", False)
+            and not getattr(s, "ban_kind", "")
+        ):
+            s.force_submit_authorized = True
+            s.teacher_action_title = title
+            s.teacher_action_reason = clean
+            self._changed()
+            return {"type": "teacher_force_submit", "title": title, "reason": clean}
+        if s.finished:
+            detail = f"{clean}\n你的答卷已经提交，本次成绩 {s.score} 分。请联系老师。"
+        elif not s.connected:
+            detail = f"{clean}\n客户端当前未连接，请在重新连接后联系老师。"
+        else:
+            detail = f"{clean}\n你还没有开始答题，本次无需交卷。请联系老师。"
+        return {"type": "server_notice", "action": "force_submit", "title": title, "reason": clean, "detail": detail}
+
+    def teacher_ban_ip(self, client_id: str, reason: str = "", permanent: bool = False) -> dict[str, Any] | None:
+        """老师右键临时/永久封禁该客户端 IP：返回给客户端的提示；当前连接由调用方发送提示后断开。"""
+        s = self.sessions.get(client_id)
+        if s is None:
+            return None
+        clean = reason.strip() if isinstance(reason, str) else ""
+        clean = clean or (DEFAULT_PERMANENT_BAN_REASON if permanent else DEFAULT_TEMP_BAN_REASON)
+        ip = s.ip
+        self.ip_reconnect_restart.discard(ip)
+        if permanent:
+            self.ip_permanent_bans[ip] = clean
+            self.ip_temp_bans.pop(ip, None)
+            return self._ban_notice_payload("permanent_ban", clean)
+        if ip in self.ip_permanent_bans:
+            return self._ban_notice_payload("permanent_ban", self.ip_permanent_bans[ip])
+        self.ip_temp_bans[ip] = clean
+        return self._ban_notice_payload("temp_ban", clean)
+
+    def teacher_unban_ip(self, client_id: str, permanent: bool = False) -> str | None:
+        """老师解除该客户端 IP 的临时/永久封禁；返回解除的类型（"temp_ban"/"permanent_ban"）或 None。"""
+        s = self.sessions.get(client_id)
+        if s is None:
+            return None
+        if permanent:
+            if self.ip_permanent_bans.pop(s.ip, None) is not None:
+                return "permanent_ban"
+            return None
+        if self.ip_temp_bans.pop(s.ip, None) is not None:
+            return "temp_ban"
+        return None
+
+    def teacher_message_payload(self, client_id: str, information: str) -> dict[str, Any] | None:
+        """老师右键“发送消息”：返回给指定客户端的消息载荷；空消息返回 None。"""
+        if self.sessions.get(client_id) is None:
+            return None
+        text = information.strip() if isinstance(information, str) else ""
+        if not text:
+            return None
+        return {"type": "server_message", "information": text}
+
     def _retest_limit_error(self) -> dict[str, Any]:
-        limit = self.state.max_attempts_per_ip
         return self._error(
-            f"该 IP 已达到重测次数上限（最多 {limit} 次），本轮考试不能再次开始。",
+            "本轮测试次数已用完，无法再次开始。请等待老师重新开始考试。",
             "retest_limit",
         )
 
@@ -703,6 +1103,7 @@ class ExamService:
         s.name = name[:60]
         # 记录本场考试该 IP 的姓名：同一场考试内不再重复询问
         self.ip_names[s.ip] = s.name
+        self.ip_known_names[s.ip] = s.name
         # 客户端点击“开始答题/重新测试”表示要开始新的一轮：先清掉上一轮（含超时自动结算）的结束状态，
         # 否则超时/交卷过的会话会被当成已结束而永远无法再次测试。
         if message.get("new_attempt") and self.state.running and (s.finished or s.timed_out):
@@ -744,6 +1145,7 @@ class ExamService:
         s.started_at = None
         s.order = []
         s.answers = {}
+        s.restart_pending_start = False
 
     def _retest(self, s: ClientSession, now: float) -> dict[str, Any]:
         """同一连接重新测试：清空本轮作答状态，并重新计入一次测试次数。"""
@@ -808,35 +1210,64 @@ class ExamService:
 
     def _submit(self, s: ClientSession, message: dict[str, Any], now: float) -> dict[str, Any]:
         total = self.state.total
+        teacher_authorized = bool(getattr(s, "force_submit_authorized", False))
+        force = message.get("force") is True and (
+            (self.state.has_started and not self.state.running) or teacher_authorized
+        )
+        if not self.state.running and not force:
+            return self._error(NOT_STARTED)
         if s.finished:
             return self._error("答案已提交，请勿重复提交")
+        if force:
+            if s.rejected:
+                return self._retest_limit_error()
+            if not s.attempt_counted or s.started_at is None:
+                return self._error("当前没有正在进行的作答，无需提交")
         answers = message.get("answers")
+        if answers is None and force:
+            answers = []
         if not isinstance(answers, list):
             return self._error("answers 必须是数组")
-        if not answers:
-            return self._error("提交内容为空：answers 数组不能为空")
-        if len(answers) != total:
-            return self._error(f"提交的答案数量应为 {total} 题，实际收到 {len(answers)} 题")
-
         answered: dict[Any, str] = {}
         used: set[Any] = set()
-        for item in answers:
-            if not isinstance(item, dict) or "id" not in item:
-                return self._error("answers 中每一项都必须是包含 id 和 answer 的对象")
-            qid = item["id"]
-            if isinstance(qid, bool) or not isinstance(qid, (int, str)):
-                return self._error(f"答案中的题目编号不合法：{qid!r}")
-            if self.state.index_of(qid) < 0:
-                return self._error(f"答案中包含未知的题目编号：{qid!r}")
-            key = self.state.index_of(qid)
-            if key in used:
-                return self._error(f"题目编号重复：{qid!r}")
-            used.add(key)
-            raw = item.get("answer", "")
-            answered[qid] = raw.strip() if isinstance(raw, str) else ""
-
-        if len(used) != total:
-            return self._error(f"提交的答案应覆盖全部 {total} 题")
+        if force:
+            # 老师停止考试时的自动交卷：允许部分作答甚至空作答；
+            # 只采纳合法且非空的已选答案，未作答/非法项按未作答（错误）处理。
+            for item in answers:
+                if not isinstance(item, dict) or "id" not in item:
+                    continue
+                qid = item["id"]
+                if isinstance(qid, bool) or not isinstance(qid, (int, str)):
+                    continue
+                key = self.state.index_of(qid)
+                if key < 0 or key in used:
+                    continue
+                used.add(key)
+                raw = item.get("answer", "")
+                val = raw.strip() if isinstance(raw, str) else ""
+                if val:
+                    answered[qid] = val
+        else:
+            if not answers:
+                return self._error("提交内容为空：answers 数组不能为空")
+            if len(answers) != total:
+                return self._error(f"提交的答案数量应为 {total} 题，实际收到 {len(answers)} 题")
+            for item in answers:
+                if not isinstance(item, dict) or "id" not in item:
+                    return self._error("answers 中每一项都必须是包含 id 和 answer 的对象")
+                qid = item["id"]
+                if isinstance(qid, bool) or not isinstance(qid, (int, str)):
+                    return self._error(f"答案中的题目编号不合法：{qid!r}")
+                if self.state.index_of(qid) < 0:
+                    return self._error(f"答案中包含未知的题目编号：{qid!r}")
+                key = self.state.index_of(qid)
+                if key in used:
+                    return self._error(f"题目编号重复：{qid!r}")
+                used.add(key)
+                raw = item.get("answer", "")
+                answered[qid] = raw.strip() if isinstance(raw, str) else ""
+            if len(used) != total:
+                return self._error(f"提交的答案应覆盖全部 {total} 题")
 
         correct = 0
         for q in self.state.questions:
@@ -851,11 +1282,19 @@ class ExamService:
         s.timed_out = False
         s.answers = answered
         s.correct = correct
-        s.answered = total
+        s.answered = len(answered) if force else total
         s.score = correct * self.state.points_per_question
         s.current_index = total
         s.submitted_at = now
         s.elapsed_ms = self._elapsed_ms(message, s, now)
+        teacher_title = getattr(s, "teacher_action_title", "") or "老师已要求立即交卷"
+        teacher_reason = getattr(s, "teacher_action_reason", "") or DEFAULT_SUBMIT_REASON
+        if teacher_authorized:
+            # 老师“立即交卷”已结算：清空授权与提示字段（剩余次数已在 teacher_force_submit 中清空）
+            s.force_submit_authorized = False
+            s.teacher_action_title = ""
+            s.teacher_action_reason = ""
+            self.ip_retest_cleared.add(s.ip)
         # 记录该 IP 本轮最近一次完成测试的得分：之后刷新或重新打开客户端，握手即可回显“上一轮得分”
         self.ip_last_scores[s.ip] = s.score
         # 保存该 IP 本轮最近一次交卷的答案：之后重启/刷新客户端（本地无作答记录）查看解析仍显示“你的答案”
@@ -873,6 +1312,14 @@ class ExamService:
             "elapsed_ms": s.elapsed_ms,
             "message": "测试结束",
         }
+        if force:
+            payload["forced"] = True
+        if teacher_authorized:
+            payload["teacher_title"] = teacher_title
+            payload["teacher_action"] = "force_submit"
+            payload["teacher_detail"] = (
+                f"{teacher_reason}\n你的答卷已提交，本次成绩 {s.score} 分。请联系老师了解后续安排。"
+            )
         payload.update(self._limits_payload(s, now))
         return payload
 
@@ -896,29 +1343,35 @@ class ExamService:
             if self.state.running:
                 return self._error("考试进行中，结束后才能查看解析")
             return self._error("老师未开启解析")
-        # 以服务端记录的已提交答案为权威；未交卷/超时的会话则采用客户端随请求上报的作答
+        # 当前会话是否参加了这一轮（已开始/已作答/已交卷）。老师开始新一轮后未点击“开始答题”的
+        # 客户端仍可能残留上一轮本地的 lastAnswers，这些旧答案绝不能当作本轮作答展示。
+        participated = bool(
+            s.finished
+            or s.attempt_counted
+            or s.started_at is not None
+            or s.current_index > 0
+            or s.answered > 0
+        )
         answered: dict[Any, str] = {}
-        raw = message.get("answers")
-        if isinstance(raw, list):
-            by_id = {q["id"]: q for q in self.state.questions}
-            for item in raw:
-                if not isinstance(item, dict) or "id" not in item:
-                    continue
-                qid = item["id"]
-                if isinstance(qid, bool) or qid not in by_id:
-                    continue
-                val = item.get("answer", "")
-                answered[qid] = val.strip() if isinstance(val, str) else ""
-        # 服务端保存的本轮已提交答案为权威：当前会话刚交卷用 s.answers；
-        # 同一 IP 答题完成后重启/刷新客户端时新会话没有 s.answers（本地 lastAnswers 也为空），
-        # 用该 IP 最近一次交卷保存的答案，解析中仍能显示实际选择的“你的答案”而不是“（未作答）”。
-        saved_answers: dict[Any, str] | None = None
-        if s.finished and s.answers:
-            saved_answers = s.answers
+        if s.finished:
+            # 本轮已交卷/超时：以服务端记录的已提交答案为权威（即使为空也不回退到客户端上报或旧尝试）
+            answered.update(s.answers)
+        elif participated:
+            # 本轮已开始但尚未交卷（如老师直接停止）：采用客户端随请求上报的本轮作答
+            raw = message.get("answers")
+            if isinstance(raw, list):
+                by_id = {q["id"]: q for q in self.state.questions}
+                for item in raw:
+                    if not isinstance(item, dict) or "id" not in item:
+                        continue
+                    qid = item["id"]
+                    if isinstance(qid, bool) or qid not in by_id:
+                        continue
+                    val = item.get("answer", "")
+                    answered[qid] = val.strip() if isinstance(val, str) else ""
         elif self.ip_last_answers.get(s.ip):
-            saved_answers = self.ip_last_answers.get(s.ip)
-        if saved_answers:
-            answered.update(saved_answers)
+            # 本轮参加者交卷后重启/刷新客户端（新会话未开始新作答）：用该 IP 本轮最近一次提交的答案
+            answered.update(self.ip_last_answers.get(s.ip) or {})
         frozen = self._frozen_orders.get(s.ip)
         if frozen is not None and len(frozen) == self.state.total:
             # 本轮结束前实际拿到的题序：刷新/重连后仍按同一顺序展示解析，不再随机新顺序

@@ -14,6 +14,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -289,9 +290,12 @@ class UiFeatureTests(unittest.TestCase):
         svc.client_connected("c1", "10.0.0.7")
         svc.handle("c1", "10.0.0.7", hello_payload())
         svc.handle("c1", "10.0.0.7", {"type": "set_name", "name": "张三"})
-        svc.client_connected("c2", "10.0.0.7")
-        svc.handle("c2", "10.0.0.7", hello_payload())
-        res = svc.handle("c2", "10.0.0.7", {"type": "set_name", "name": "李四"})[0][1]
+        # 先完成唯一一次作答，再在同一连接上点“重新测试”→ 返回 retest_limit，状态“次数已用完”
+        answers = [{"id": q["id"], "answer": q["answer"]} for q in win._questions]
+        self.assertEqual(
+            svc.handle("c1", "10.0.0.7", {"type": "submit", "answers": answers})[0][1]["type"], "result",
+        )
+        res = svc.handle("c1", "10.0.0.7", {"type": "retest"})[0][1]
         self.assertEqual(res.get("code"), "retest_limit")
         win.refresh_table()
         self.assertEqual(win.table.rowCount(), 1)
@@ -410,6 +414,44 @@ class UiFeatureTests(unittest.TestCase):
         # 界面不再显示任何“当前测试人：<姓名>”文本
         self.assertNotIn("当前测试人", win.dash_title.text())
 
+    # ---- 老师停止考试：状态不再停留在“答题中”；客户端自动提交后结算为已结束并显示分数 ----
+    def test_stop_exam_does_not_leave_answering_status_and_force_submit_settles(self):
+        win = self.win
+        svc = win.service
+        qs = win._questions
+        svc.start_exam(qs, 5)
+        svc.client_connected("c1", "10.0.0.5")
+        svc.handle("c1", "10.0.0.5", hello_payload())
+        svc.handle("c1", "10.0.0.5", {"type": "set_name", "name": "张三", "new_attempt": True})
+        svc.handle("c1", "10.0.0.5", {"type": "get_question", "index": 1})
+        win.refresh_table()
+        self.assertEqual(win.table.item(0, 3).text(), "答题中")
+        self.assertEqual(win.dash_title.text(), "正在测试人数：1 人")
+
+        # 老师点击“停止考试”：尚未收到客户端自动交卷前也不应再显示“答题中”
+        svc.stop_exam()
+        win.refresh_table()
+        self.assertEqual(win.table.item(0, 3).text(), "考试已停止")
+        self.assertEqual(win.table.item(0, 4).text(), "—")
+        self.assertEqual(win.dash_title.text(), "正在测试人数：0 人")
+
+        # 客户端收到 exam_stopped 后立刻 force=true 提交已选答案（部分作答）→ 服务端结算
+        answers = [
+            {"id": qs[0]["id"], "answer": qs[0]["answer"]},
+            {"id": qs[1]["id"], "answer": qs[1]["answer"]},
+        ]
+        res = svc.handle("c1", "10.0.0.5", {"type": "submit", "force": True, "answers": answers, "elapsed_ms": 5000})[0][1]
+        self.assertEqual(res["type"], "result")
+        win.refresh_table()
+        row = [win.table.item(0, c).text() for c in range(10)]
+        self.assertEqual(row[3], "已结束")
+        self.assertEqual(row[4], "分数：10")
+        self.assertEqual((row[5], row[6]), ("2", str(len(qs))))
+        self.assertEqual(row[9], "00:05")
+        self.assertNotEqual(row[8], "—")
+        rec = win._grade_records()[0]
+        self.assertEqual((rec.name, rec.status, rec.score, rec.correct, rec.elapsed_ms), ("张三", "已结束", 10, 2, 5000))
+
     # ---- 显示顺序按钮：对话框选项、保存并持久化 ----
     def test_display_order_button_opens_dialog_and_saves_mode(self):
         win = self.win
@@ -457,6 +499,48 @@ class UiFeatureTests(unittest.TestCase):
         win.btn_display_order.click()
         self.assertEqual(load_config(self.cfg_path)["display_order"], "score")
         self.assertEqual(win.cfg["display_order"], "score")
+
+    # ---- 同一 IP 正在测试时打开第二个客户端：自动拒绝，列表仍显示第一个客户端进度 ----
+    def test_duplicate_client_is_rejected_and_keeps_first_progress(self):
+        win = self.win
+        svc = win.service
+        svc.start_exam(win._questions, 5)
+        svc.client_connected("c1", "10.0.0.5")
+        svc.handle("c1", "10.0.0.5", hello_payload())
+        svc.handle("c1", "10.0.0.5", {"type": "set_name", "name": "张三", "new_attempt": True})
+        svc.handle("c1", "10.0.0.5", {"type": "get_question", "index": 1})
+        svc.handle("c1", "10.0.0.5", {"type": "get_question", "index": 2})
+        win.refresh_table()
+        self.assertEqual(win.table.rowCount(), 1)
+        self.assertEqual(win.table.item(0, 2).text(), "2/5")
+
+        sent: list = []
+        closed: list = []
+        orig_send, orig_close = win.bridge.send_json, win.bridge.close_client
+        win.bridge.send_json = lambda cid, payload: sent.append((cid, payload)) or True
+        win.bridge.close_client = lambda cid, code=1008, reason="": closed.append((cid, code, reason)) or True
+        try:
+            win._on_client_connected("c2", "10.0.0.5")
+        finally:
+            win.bridge.send_json, win.bridge.close_client = orig_send, orig_close
+        self.assertEqual(sent, [("c2", {
+            "type": "error",
+            "message": "同一 IP 已有客户端正在测试，请关闭其他客户端后再连接",
+            "code": "duplicate_client",
+        })])
+        self.assertEqual(closed, [("c2", 1008, "duplicate_client")])
+        self.assertIn("同一 IP 已有客户端正在测试", win.statusBar().currentMessage())
+
+        win.refresh_table()
+        # 第二个客户端不出现在列表，也不覆盖第一个客户端
+        self.assertEqual(win.table.rowCount(), 1)
+        row = [win.table.item(0, c).text() for c in range(10)]
+        self.assertEqual((row[0], row[2], row[3]), ("张三", "2/5", "答题中"))
+        self.assertNotIn("c2", win._row_ids)
+        self.assertIn("在线客户端 1 人", win.dash_sub.text())
+        self.assertIn("正在测试人数：1 人", win.dash_title.text())
+        self.assertEqual((svc.sessions["c1"].current_index, svc.sessions["c1"].attempt_counted), (2, True))
+        self.assertTrue(svc.sessions["c2"].duplicate_rejected)
 
     # ---- 显示顺序排序：按提交时间 / 按成绩，测试完成的人在前、同状态排一起 ----
     def test_display_order_sorts_by_submit_time_and_by_score(self):
@@ -766,7 +850,7 @@ class UiFeatureTests(unittest.TestCase):
         return [self.win.table.item(row, c).text() for c in range(5)]
 
     # ---- 4. 同一 IP 重测次数限制 ----
-    def test_retest_limit_blocks_extra_connection_from_same_ip(self):
+    def test_same_ip_second_client_rejected_while_first_answering(self):
         errors: list[BaseException] = []
         log: list[str] = []
 
@@ -782,16 +866,10 @@ class UiFeatureTests(unittest.TestCase):
                     assert ack["name"] == "张三", ack
                     log.append("first attempt allowed")
                     with connect(f"ws://127.0.0.1:{self.port}", open_timeout=5) as ws2:
-                        ws2.send(json.dumps({"type": "hello", "client_hash": client_expected_hash()}))
-                        assert self._recv_type(ws2, "handshake")["type"] == "handshake"
-                        ws2.send(json.dumps({"type": "set_name", "name": "李四"}))
                         err = self._recv_type(ws2, "error")
-                        assert err["type"] == "error" and err.get("code") == "retest_limit", err
-                        assert "重测次数" in err["message"], err
+                        assert err["type"] == "error" and err.get("code") == "duplicate_client", err
+                        assert "已有客户端正在测试" in err["message"], err
                         log.append(f"second attempt blocked: {err['message']}")
-                        ws2.send(json.dumps({"type": "get_question", "index": 1}))
-                        err2 = self._recv_type(ws2, "error")
-                        assert err2["type"] == "error" and err2.get("code") == "retest_limit", err2
                     # 第一条连接仍可继续答题
                     ws1.send(json.dumps({"type": "get_question", "index": 1}))
                     assert self._recv_type(ws1, "question")["type"] == "question"
@@ -803,6 +881,310 @@ class UiFeatureTests(unittest.TestCase):
         self._run_worker(worker)
         if errors:
             raise errors[0]
+
+
+    # ---- 右键原因对话框：可输入/选择预设、新增/删除预设、空输入用默认原因 ----
+    def test_reason_dialog_default_preset_add_delete_and_persist(self):
+        from app.ui import ReasonDialog, WheelSafeComboBox
+        win = self.win
+        saved: list[list[str]] = []
+        dlg = ReasonDialog(
+            win, "断开连接", "确定断开与张三(10.0.0.5)的连接吗", "断开连接原因",
+            ["原因A", "原因B"], "默认原因", "确定断开", on_presets_changed=lambda p: saved.append(list(p)),
+        )
+        self.assertEqual(dlg.windowTitle(), "断开连接")
+        self.assertEqual(dlg.heading_label.text(), "确定断开与张三(10.0.0.5)的连接吗")
+        self.assertEqual(dlg.reason_label.text(), "断开连接原因")
+        self.assertEqual(dlg.input.text(), "")
+        self.assertFalse(dlg.preset_combo.isEditable())
+        self.assertIsInstance(dlg.preset_combo, WheelSafeComboBox)
+        self.assertEqual([dlg.preset_combo.itemText(i) for i in range(dlg.preset_combo.count())], ["原因A", "原因B"])
+        wheel_evt = mock.Mock()
+        dlg.preset_combo.wheelEvent(wheel_evt)
+        wheel_evt.ignore.assert_called_once()
+        dlg.confirm_btn.click()
+        self.assertEqual(dlg.reason(), "默认原因")
+
+        dlg2 = ReasonDialog(win, "断开连接", "标题", "断开连接原因", ["原因A"], "默认原因", "确定断开")
+        dlg2.preset_combo.setCurrentIndex(0)   # 从下拉列表选择预设 → 填入输入框
+        self.assertEqual(dlg2.input.text(), "原因A")
+        dlg2.confirm_btn.click()
+        self.assertEqual(dlg2.reason(), "原因A")
+
+        dlg3 = ReasonDialog(win, "断开连接", "标题", "断开连接原因", ["原因A"], "默认原因", "确定断开")
+        dlg3.input.setText("手动输入的原因")
+        dlg3.confirm_btn.click()
+        self.assertEqual(dlg3.reason(), "手动输入的原因")
+
+        dlg4 = ReasonDialog(
+            win, "断开连接", "标题", "断开连接原因", ["旧预设"], "默认原因", "确定断开",
+            on_presets_changed=lambda p: saved.append(list(p)),
+        )
+        with mock.patch("app.ui.QInputDialog.getText", return_value=("新预设", True)):
+            dlg4.add_preset_btn.click()
+        self.assertEqual(dlg4.presets, ["旧预设", "新预设"])
+        self.assertEqual(dlg4.preset_combo.currentText(), "新预设")
+        self.assertEqual(dlg4.input.text(), "新预设")
+        self.assertEqual(saved[-1], ["旧预设", "新预设"])
+        self.assertIn("已新增预设", dlg4.preset_hint.text())
+        with mock.patch("app.ui.QInputDialog.getText", return_value=("新预设", True)):
+            dlg4.add_preset_btn.click()
+        self.assertEqual(dlg4.presets, ["旧预设", "新预设"])
+        self.assertIn("已存在", dlg4.preset_hint.text())
+        dlg4.delete_preset_btn.click()
+        self.assertEqual(dlg4.presets, ["旧预设"])
+        self.assertEqual(dlg4.input.text(), "")
+        self.assertEqual(saved[-1], ["旧预设"])
+        self.assertIn("已删除预设", dlg4.preset_hint.text())
+
+        # 通过 _ask_reason 走真实模态：输入原因 + 空输入默认原因 + 对话内新增预设并持久化到配置
+        seen: dict = {}
+
+        def interact_custom():
+            d = win.last_reason_dialog
+            seen["heading"] = d.heading_label.text()
+            seen["default"] = d.default_reason
+            d.input.setText("测试原因")
+            d.confirm_btn.click()
+
+        QTimer.singleShot(0, interact_custom)
+        ok, reason = win._ask_reason(
+            "断开连接", "确定断开与张三(10.0.0.5)的连接吗", "断开连接原因", "默认原因", "确定断开",
+        )
+        self.assertEqual((ok, reason), (True, "测试原因"))
+        self.assertEqual(seen["heading"], "确定断开与张三(10.0.0.5)的连接吗")
+
+        QTimer.singleShot(0, lambda: win.last_reason_dialog.confirm_btn.click())
+        ok, reason = win._ask_reason("断开连接", "标题", "断开连接原因", "默认原因", "确定断开")
+        self.assertEqual((ok, reason), (True, "默认原因"))
+
+        with mock.patch("app.ui.QInputDialog.getText", return_value=("新保存预设", True)):
+            def interact_add():
+                d = win.last_reason_dialog
+                d.add_preset_btn.click()
+                d.confirm_btn.click()
+            QTimer.singleShot(0, interact_add)
+            ok, reason = win._ask_reason("断开连接", "标题", "断开连接原因", "默认原因", "确定")
+        self.assertEqual((ok, reason), (True, "新保存预设"))
+        self.assertIn("新保存预设", load_config(self.cfg_path)["reason_presets"])
+
+        # 取消对话框不改任何东西
+        QTimer.singleShot(0, lambda: win.last_reason_dialog.cancel_btn.click())
+        self.assertEqual(win._ask_reason("断开连接", "标题", "断开连接原因", "默认原因"), (False, ""))
+
+    # ---- 列表右键菜单 + 五类操作：载荷/断开/反馈/状态 ----
+    def test_client_context_menu_and_teacher_actions(self):
+        from app.server_core import (
+            DEFAULT_DISCONNECT_REASON, DEFAULT_PERMANENT_BAN_REASON,
+            DEFAULT_SUBMIT_REASON, DEFAULT_TEMP_BAN_REASON,
+        )
+
+        win = self.win
+        svc = win.service
+        qs = win._questions
+        svc.start_exam(qs, 5)
+
+        def add(cid: str, ip: str, name: str, start: bool = True) -> None:
+            svc.client_connected(cid, ip)
+            payload = hello_payload()
+            payload["name"] = name
+            self.assertEqual(svc.handle(cid, ip, payload)[0][1]["type"], "handshake")
+            if start:
+                svc.handle(cid, ip, {"type": "set_name", "name": name, "new_attempt": True})
+                svc.handle(cid, ip, {"type": "get_question", "index": 1})
+
+        add("c1", "10.0.0.5", "张三")
+        add("c2", "10.0.0.6", "李四")
+        add("c3", "10.0.0.7", "王五")
+        add("c4", "10.0.0.8", "赵六")
+        add("c5", "10.0.0.9", "钱七", start=False)
+        win.refresh_table()
+
+        # 右键菜单项（顺序与文字）
+        self.assertEqual(win.table.contextMenuPolicy(), Qt.CustomContextMenu)
+        menu = win._build_client_context_menu("c1")
+        labels = [a.text() for a in menu.actions() if not a.isSeparator()]
+        self.assertEqual(labels, ["断开连接", "立即交卷", "临时封禁该ip", "封禁该ip", "发送消息"])
+        self.assertEqual([a.text() for a in menu.actions() if a.isSeparator()], [""])
+
+        ask_calls: list = []
+        msg_calls: list = []
+        infos: list = []
+        warnings: list = []
+        sent: list = []
+        closed: list = []
+
+        def fake_ask(title, heading, label, default, confirm="确定"):
+            ask_calls.append((title, heading, label, default, confirm))
+            return True, "老师自定义原因"
+
+        orig_send, orig_close = win.bridge.send_json, win.bridge.close_client
+        win._ask_reason = fake_ask
+        win.bridge.send_json = lambda cid, payload: sent.append((cid, payload)) or True
+        win.bridge.close_client = lambda cid, code=1008, reason="": closed.append((cid, code, reason)) or True
+        try:
+            with mock.patch("app.ui.QMessageBox.information",
+                            side_effect=lambda parent, title, text: infos.append((title, text))), \
+                 mock.patch("app.ui.QMessageBox.warning",
+                            side_effect=lambda parent, title, text: warnings.append((title, text))):
+                # 1) 断开连接
+                win._action_disconnect_client("c1")
+                self.assertEqual(ask_calls[-1][:4], (
+                    "断开连接", "确定断开与张三(10.0.0.5)的连接吗", "断开连接原因", DEFAULT_DISCONNECT_REASON,
+                ))
+                self.assertEqual(sent[-1], ("c1", {
+                    "type": "server_notice", "action": "disconnect",
+                    "title": "老师已断开连接", "reason": "老师自定义原因",
+                    "detail": "老师自定义原因\n你可以点击“重新连接”重新开始测试，或联系老师。",
+                }))
+                self.assertEqual(closed[-1], ("c1", 1008, "server_disconnect"))
+                self.assertIn("已断开与张三(10.0.0.5)的连接", infos[-1][1])
+                self.assertIn("已断开与张三(10.0.0.5)的连接", win.statusBar().currentMessage())
+
+                # 2) 立即交卷：发指令 + 清空剩余次数；模拟客户端 force 提交后结算并带提示
+                win._action_force_submit_client("c2")
+                self.assertEqual(ask_calls[-1][:4], (
+                    "立即交卷", "确定要求李四(10.0.0.6)立即交卷吗", "立即交卷原因", DEFAULT_SUBMIT_REASON,
+                ))
+                self.assertEqual(sent[-1], ("c2", {
+                    "type": "teacher_force_submit", "title": "老师已要求立即交卷", "reason": "老师自定义原因",
+                }))
+                self.assertIn("立即交卷", infos[-1][1])
+                self.assertEqual(svc.remaining_attempts("10.0.0.6"), 0)
+                res = svc.handle("c2", "10.0.0.6", {
+                    "type": "submit", "force": True, "elapsed_ms": 1000,
+                    "answers": [{"id": qs[0]["id"], "answer": qs[0]["answer"]}],
+                })[0][1]
+                self.assertEqual(res["type"], "result")
+                self.assertEqual(res["teacher_title"], "老师已要求立即交卷")
+                self.assertEqual(res["teacher_detail"], (
+                    "老师自定义原因\n你的答卷已提交，本次成绩 5 分。请联系老师了解后续安排。"
+                ))
+                self.assertTrue(svc.sessions["c2"].finished)
+                self.assertEqual(svc.remaining_attempts("10.0.0.6"), 0)
+
+                # 3) 临时封禁该 ip
+                win._action_ban_client("c3", False)
+                self.assertEqual(ask_calls[-1][:4], (
+                    "临时封禁该ip", "确定临时封禁王五(10.0.0.7)吗", "临时封禁原因", DEFAULT_TEMP_BAN_REASON,
+                ))
+                self.assertEqual(sent[-1][1]["action"], "temp_ban")
+                self.assertEqual(sent[-1][1]["reason"], "老师自定义原因")
+                self.assertEqual(sent[-1][1]["title"], "你已被暂时限制连接")
+                self.assertEqual(closed[-1], ("c3", 1008, "temp_ban"))
+                self.assertEqual(svc.ip_temp_bans["10.0.0.7"], "老师自定义原因")
+                self.assertIn("本轮考试结束或开始新一轮后会自动解除", infos[-1][1])
+                menu_temp = {a.text(): a for a in win._build_client_context_menu("c3").actions() if not a.isSeparator()}
+                self.assertIn("解除临时封禁", menu_temp)
+                self.assertTrue(menu_temp["解除临时封禁"].isEnabled())
+                win._action_unban_client("c3", False)
+                self.assertNotIn("10.0.0.7", svc.ip_temp_bans)
+                self.assertIn("已解除对 王五(10.0.0.7) 的临时封禁", infos[-1][1])
+
+                # 4) 永久封禁该 ip
+                win._action_ban_client("c4", True)
+                self.assertEqual(ask_calls[-1][:4], (
+                    "封禁该ip", "确定封禁赵六(10.0.0.8)吗", "封禁原因", DEFAULT_PERMANENT_BAN_REASON,
+                ))
+                self.assertEqual(sent[-1][1]["action"], "ban_forever")
+                self.assertEqual(sent[-1][1]["title"], "你已被限制连接")
+                self.assertEqual(closed[-1], ("c4", 1008, "ban_forever"))
+                self.assertEqual(svc.ip_permanent_bans["10.0.0.8"], "老师自定义原因")
+                self.assertIn("重启服务端后会自动解除", infos[-1][1])
+                menu_perm = {a.text(): a for a in win._build_client_context_menu("c4").actions() if not a.isSeparator()}
+                self.assertIn("解除封禁", menu_perm)
+                self.assertFalse(menu_perm["临时封禁该ip"].isEnabled())
+                win._action_unban_client("c4", True)
+                self.assertNotIn("10.0.0.8", svc.ip_permanent_bans)
+                self.assertIn("已解除对 赵六(10.0.0.8) 的封禁", infos[-1][1])
+
+                # 5) 发送消息
+                win._ask_message = lambda label: (msg_calls.append(label) or True, "请认真作答")
+                win._action_send_message("c5")
+                self.assertEqual(msg_calls[-1], "钱七(10.0.0.9)")
+                self.assertEqual(sent[-1], ("c5", {"type": "server_message", "information": "请认真作答"}))
+                self.assertEqual(infos[-1], ("操作成功", "消息发送成功"))
+                self.assertEqual(win.statusBar().currentMessage(), "消息发送成功")
+
+                # 消息为空 → 警告反馈，不发送
+                sent_before = len(sent)
+                win._ask_message = lambda label: (True, "   ")
+                win._action_send_message("c5")
+                self.assertEqual(len(sent), sent_before)
+                self.assertIn("消息内容不能为空", warnings[-1][1])
+
+                # 取消原因对话框 → 不发送/不修改
+                sent_before, closed_before = len(sent), len(closed)
+                win._ask_reason = lambda *a, **k: (False, "")
+                win._action_disconnect_client("c5")
+                self.assertEqual((len(sent), len(closed)), (sent_before, closed_before))
+        finally:
+            win.bridge.send_json, win.bridge.close_client = orig_send, orig_close
+
+    def test_reconnected_client_actions_target_live_session_not_old_row(self):
+        """列表保留已完成旧行时，客户端重连后右键的断开连接/发送消息应作用于新的在线会话，而非提示离线。"""
+        win = self.win
+        svc = win.service
+        qs = win._questions
+        svc.start_exam(qs, 5)
+        ip = "10.0.0.5"
+        svc.client_connected("c1", ip)
+        p1 = hello_payload()
+        p1["name"] = "张三"
+        self.assertEqual(svc.handle("c1", ip, p1)[0][1]["type"], "handshake")
+        svc.handle("c1", ip, {"type": "set_name", "name": "张三", "new_attempt": True})
+        answers = [{"id": q["id"], "answer": q["answer"]} for q in qs]
+        res = svc.handle("c1", ip, {"type": "submit", "answers": answers})[0][1]
+        self.assertEqual((res["type"], res["score"]), ("result", 25))
+        svc.client_disconnected("c1")
+        # 学生重新打开/刷新客户端：新会话 c2 已在线（握手沿用姓名），尚未开始新的作答
+        svc.client_connected("c2", ip)
+        p2 = hello_payload()
+        p2["name"] = "张三"
+        hs = svc.handle("c2", ip, p2)[0][1]
+        self.assertEqual((hs["type"], hs["name"]), ("handshake", "张三"))
+        self.assertTrue(svc.sessions["c2"].connected)
+        win.refresh_table()
+        # 列表按既有规则仍显示 c1 的已完成成绩行（行 id 仍是旧会话 c1）
+        self.assertEqual(win._row_ids, ["c1"])
+        self.assertEqual((win.table.item(0, 0).text(), win.table.item(0, 3).text()), ("张三", "已结束"))
+        # 但右键操作解析到同一 IP 当前在线的 c2
+        self.assertEqual(win._resolve_action_session("c1").client_id, "c2")
+        self.assertEqual(win._resolve_action_cid("c1"), "c2")
+        menu = {a.text(): a for a in win._build_client_context_menu("c1").actions() if not a.isSeparator()}
+        self.assertIn("断开连接", menu)
+
+        sent: list = []
+        closed: list = []
+        infos: list = []
+        warnings: list = []
+        orig_send, orig_close = win.bridge.send_json, win.bridge.close_client
+        win.bridge.send_json = lambda cid, payload: sent.append((cid, payload)) or True
+        win.bridge.close_client = lambda cid, code=1008, reason="": closed.append((cid, code, reason)) or True
+        win._ask_message = lambda label: (True, "请认真作答")
+        win._ask_reason = lambda *a, **k: (True, "测试原因")
+        try:
+            with mock.patch("app.ui.QMessageBox.information",
+                            side_effect=lambda parent, title, text: infos.append((title, text))), \
+                 mock.patch("app.ui.QMessageBox.warning",
+                            side_effect=lambda parent, title, text: warnings.append((title, text))):
+                # 用列表行的旧 id 调用：发送消息实际发给在线 c2
+                win._action_send_message("c1")
+                self.assertEqual(sent[-1], ("c2", {"type": "server_message", "information": "请认真作答"}))
+                self.assertNotIn("离线", infos[-1][1])
+                self.assertEqual(warnings, [])
+                # 用列表行的旧 id 调用：断开连接实际断开在线 c2
+                win._action_disconnect_client("c1")
+                self.assertEqual(sent[-1][0], "c2")
+                self.assertEqual(sent[-1][1]["action"], "disconnect")
+                self.assertEqual(closed[-1], ("c2", 1008, "server_disconnect"))
+                self.assertIn("已断开与张三(10.0.0.5)的连接", infos[-1][1])
+                self.assertNotIn("离线", infos[-1][1])
+                self.assertTrue(svc.sessions["c2"].kicked_by_teacher)
+                self.assertFalse(svc.sessions["c1"].kicked_by_teacher)
+                self.assertEqual(warnings, [])
+        finally:
+            win.bridge.send_json, win.bridge.close_client = orig_send, orig_close
 
 
 class ThemeAndFontTests(unittest.TestCase):
@@ -954,6 +1336,63 @@ class ThemeAndFontTests(unittest.TestCase):
             win3.bridge.stop()
             win3.close()
             win3.deleteLater()
+
+    # ---- 客户端防截屏设置项：默认关闭；开关保存/同步/实时推送/状态提示 ----
+    def test_screenshot_guard_setting_sync_push_and_persist(self):
+        win = self._new_window()
+        svc = win.service
+        self.assertTrue(win.page_settings.isAncestorOf(win.screenshot_check))
+        self.assertTrue(win.page_settings.isAncestorOf(win.screenshot_hint))
+        self.assertEqual(win.screenshot_check.text(), "是否开启客户端防截屏")
+        self.assertFalse(win.screenshot_check.isChecked())
+        self.assertFalse(svc.state.prevent_screenshot)
+        self.assertIs(load_config(self.cfg_path)["prevent_screenshot"], False)
+        # 连接一个已通过完整性校验的客户端（hello_payload 默认地址哈希；动态 provider 兼容缺省 ws_url）
+        svc.client_connected("c1", "10.0.0.5")
+        hp = hello_payload()
+        hp["name"] = "张三"
+        hs = svc.handle("c1", "10.0.0.5", hp)[0][1]
+        self.assertEqual(hs["type"], "handshake")
+        self.assertIs(hs["prevent_screenshot"], False)
+        sent: list = []
+        orig_send = win.bridge.send_json
+        win.bridge.send_json = lambda cid, payload: sent.append((cid, payload)) or True
+        try:
+            win.screenshot_check.setChecked(True)
+            self.assertIs(load_config(self.cfg_path)["prevent_screenshot"], True)
+            self.assertTrue(svc.state.prevent_screenshot)
+            self.assertTrue(any(
+                cid == "c1" and msg.get("type") == "limits" and msg.get("prevent_screenshot") is True
+                for cid, msg in sent
+            ))
+            self.assertIn("已开启客户端防截屏", win.statusBar().currentMessage())
+            # 客户端上报触发截屏保护：服务端记录次数/方式，老师状态栏提示
+            win._on_message("c1", "10.0.0.5", {"type": "screenshot_attempt", "method": "PrintScreen"})
+            s = svc.sessions["c1"]
+            self.assertEqual((s.screenshot_attempts, s.last_screenshot_method), (1, "PrintScreen"))
+            status = win.statusBar().currentMessage()
+            self.assertIn("张三", status)
+            self.assertIn("防截屏", status)
+            self.assertIn("PrintScreen", status)
+            # 新窗口从配置恢复为开启
+            win2 = self._new_window()
+            self.assertTrue(win2.screenshot_check.isChecked())
+            self.assertTrue(win2.service.state.prevent_screenshot)
+            # 关闭：保存并实时推送 False；不再记录新的截屏上报
+            sent.clear()
+            win.screenshot_check.setChecked(False)
+            self.assertIs(load_config(self.cfg_path)["prevent_screenshot"], False)
+            self.assertFalse(svc.state.prevent_screenshot)
+            self.assertTrue(any(
+                cid == "c1" and msg.get("type") == "limits" and msg.get("prevent_screenshot") is False
+                for cid, msg in sent
+            ))
+            self.assertIn("已关闭客户端防截屏", win.statusBar().currentMessage())
+            win._on_message("c1", "10.0.0.5", {"type": "screenshot_attempt", "method": "Win+Shift+S"})
+            self.assertEqual((s.screenshot_attempts, s.last_screenshot_method), (1, "PrintScreen"))
+            self.assertIn("已关闭客户端防截屏", win.statusBar().currentMessage())
+        finally:
+            win.bridge.send_json = orig_send
 
 
 if __name__ == "__main__":

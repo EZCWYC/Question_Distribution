@@ -33,10 +33,13 @@ from app.client_builder import (
     client_expected_hash,
     client_template_path,
     generate_client,
+    make_expected_hash_provider,
 )
 from app.server_core import (
     CLIENT_TAMPERED,
     CLIENT_TAMPERED_CODE,
+    DUPLICATE_CLIENT,
+    DUPLICATE_CLIENT_CODE,
     IP_TAMPER_BANNED,
     IP_TAMPER_BANNED_CODE,
     IP_TAMPER_BANNED_DETAIL,
@@ -49,7 +52,7 @@ NODE = os.environ.get("NODE") or r"D:\node.js\node.exe"
 
 
 class CanonicalHashTests(unittest.TestCase):
-    """去掉服务器地址字段后的哈希：不同 IP/端口/换行生成的客户端哈希相同；任何其它改动都会改变哈希。"""
+    """包含服务器地址字段（IP/端口）的哈希：不同地址/端口生成不同哈希；同地址同模板稳定；任何改动都会改变哈希。"""
 
     def test_template_hash_is_stable_hex(self):
         h = client_expected_hash()
@@ -57,16 +60,19 @@ class CanonicalHashTests(unittest.TestCase):
         self.assertEqual(h, client_expected_hash())  # 同一模板重复计算结果一致
         self.assertRegex(h, r"^[0-9a-f]{64}$")
 
-    def test_any_ip_and_port_produce_same_hash(self):
+    def test_any_ip_and_port_produce_different_hash(self):
         template = client_template_path().read_text(encoding="utf-8")
-        hashes = set()
+        hashes: dict[str, str] = {}
         for url in ("ws://192.168.1.20:7891", "ws://10.0.0.5:9000", "ws://172.16.31.250:65535", "ws://1.2.3.4:1"):
             html = build_client_html(template, url)
             self.assertIn(f'var WS_URL = "{url}";', html)
-            hashes.add(hashlib.sha256(canonical_client_html(html).encode("utf-8")).hexdigest())
-        self.assertEqual(hashes, {client_expected_hash()})
+            h = hashlib.sha256(canonical_client_html(html).encode("utf-8")).hexdigest()
+            hashes[url] = h
+            self.assertEqual(h, client_expected_hash(url))   # 服务端按同一 IP/端口字段现算的哈希
+        self.assertEqual(len(set(hashes.values())), 4)       # IP/端口字段参与哈希：各地址哈希不同
+        self.assertNotIn(client_expected_hash(), hashes.values())
 
-    def test_generated_files_for_different_servers_hash_identically(self):
+    def test_generated_files_for_different_servers_hash_differently(self):
         with tempfile.TemporaryDirectory() as d:
             a = generate_client("192.168.1.20", 7891, Path(d) / "a")
             b = generate_client("10.0.0.8", 9000, Path(d) / "b")
@@ -74,16 +80,17 @@ class CanonicalHashTests(unittest.TestCase):
             self.assertNotIn(b"\r", raw_a)  # 统一 \n 换行，不做 Windows CRLF 转换
             ha = hashlib.sha256(canonical_client_html(raw_a.decode("utf-8")).encode("utf-8")).hexdigest()
             hb = hashlib.sha256(canonical_client_html(b.read_bytes().decode("utf-8")).encode("utf-8")).hexdigest()
-            self.assertEqual(ha, hb)
-            self.assertEqual(ha, client_expected_hash())
+            self.assertNotEqual(ha, hb)
+            self.assertEqual(ha, client_expected_hash("ws://192.168.1.20:7891"))
+            self.assertEqual(hb, client_expected_hash("ws://10.0.0.8:9000"))
 
-    def test_canonical_strips_only_server_address(self):
+    def test_canonical_keeps_server_address_and_normalizes(self):
         template = client_template_path().read_text(encoding="utf-8")
         html = build_client_html(template, "ws://192.168.1.20:7891")
         canon = canonical_client_html(html)
-        self.assertIn('var WS_URL = ";', canon)
-        self.assertNotIn("192.168.1.20", canon)
-        self.assertNotIn("ws://192.168.1.20:7891", canon)
+        self.assertIn('var WS_URL = "ws://192.168.1.20:7891";', canon)
+        self.assertIn("192.168.1.20", canon)
+        self.assertIn("ws://192.168.1.20:7891", canon)
         # DOCTYPE 之前的部分不属于 documentElement.outerHTML，规范化后从 <html 开始
         self.assertTrue(canon.startswith("<html"))
         # CRLF 与 LF、末尾空白不影响哈希
@@ -92,7 +99,7 @@ class CanonicalHashTests(unittest.TestCase):
     def test_any_other_edit_changes_hash(self):
         template = client_template_path().read_text(encoding="utf-8")
         html = build_client_html(template, "ws://192.168.1.20:7891")
-        expected = client_expected_hash()
+        expected = client_expected_hash("ws://192.168.1.20:7891")
         edits = [
             html.replace("考试未开始", "考试开始"),            # 改中文文案
             html.replace("function connect()", "function connect() "),  # 只加一个空格
@@ -103,10 +110,12 @@ class CanonicalHashTests(unittest.TestCase):
             html.replace('<div class="shell">', '<div class="cheat-banner">cheat</div><div class="shell">'),
             html.replace("--primary: #2563eb;", "--primary: #ff0000;"),
             html.replace('name="qoption"', 'name="qoption" data-x="1"'),
-            # 改的是另一处 WS_URL（不是注入的地址）也不行：只去掉第一处地址值后其余差异仍会改变哈希
+            # 改了注入的 IP 字段：地址字段参与哈希，改 IP 也会改变哈希
+            html.replace("ws://192.168.1.20:7891", "ws://192.168.1.21:7891"),
+            # 改了 hello 脚本内容也会改变哈希
             html.replace(
-                'type: "hello", name: state.name || state.serverName, client_hash: hash',
-                'type: "hello", name: state.name || state.serverName, client_hash: hash + "0"',
+                'type: "hello", name: state.name || state.serverName, client_hash: hash, ws_url: WS_URL',
+                'type: "hello", name: state.name || state.serverName, client_hash: hash + "0", ws_url: WS_URL',
             ),
         ]
         for i, edited in enumerate(edits):
@@ -114,14 +123,13 @@ class CanonicalHashTests(unittest.TestCase):
                 h = hashlib.sha256(canonical_client_html(edited).encode("utf-8")).hexdigest()
                 self.assertNotEqual(h, expected)
 
-    def test_canonical_hash_not_affected_by_ws_url_lookalike_in_script(self):
-        # 脚本里用字符串拼接标记（"var " + "WS_URL = "），不会先于注入行被匹配到
+    def test_canonical_hash_includes_ws_url_field(self):
+        # 规范化不再去掉/改写 WS_URL；完整保留注入的服务器地址字段
         template = client_template_path().read_text(encoding="utf-8")
         html = build_client_html(template, "ws://192.168.1.20:7891")
         canon = canonical_client_html(html)
-        self.assertIn('var marker = "var " + "WS_URL = ";', canon)
-        self.assertIn('\n  var WS_URL = ";', canon)
-        self.assertEqual(canon.count('var WS_URL = "'), 1)  # 只有注入行；拼接片段不构成完整标记
+        self.assertIn('\n  var WS_URL = "ws://192.168.1.20:7891";', canon)
+        self.assertEqual(canon.count('var WS_URL = "'), 1)
         self.assertEqual(html.count('var WS_URL = "'), 1)
         self.assertNotIn("hash-placeholder", canon)
 
@@ -136,7 +144,7 @@ class ClientTemplateScriptTests(unittest.TestCase):
     def test_script_reports_hash_in_hello_and_handles_rejection(self):
         for needle in (
             'var WS_URL = "ws://192.168.1.20:7891";',
-            'ws.send(JSON.stringify({ type: "hello", name: state.name || state.serverName, client_hash: hash }));',
+            'ws.send(JSON.stringify({ type: "hello", name: state.name || state.serverName, client_hash: hash, ws_url: WS_URL }));',
             'function computeClientHash()',
             'subtle.digest("SHA-256"',
             'function sha256Bytes(bytes)',
@@ -152,7 +160,7 @@ class ClientTemplateScriptTests(unittest.TestCase):
             'els.examTitle.textContent = BANNED_MESSAGE;',
             'els.examDetail.textContent = BANNED_DETAIL;',
             'setConn("offline", BANNED_MESSAGE);',
-            'if (state.integrityRejected) return; // 已被判定篡改/封禁：不再重连',
+            'if (state.integrityRejected || state.duplicateRejected || state.serverBanned) return; // 已被判定篡改/封禁/重复连接：不再重连',
             'els.examRetestBtn.classList.add("hide");',
             'els.examRetestHint.classList.add("hide");',
             'els.examRetestHint.textContent = "";',
@@ -214,6 +222,45 @@ class ClientTemplateScriptTests(unittest.TestCase):
         # 普通按键不被拦截：isDevToolsShortcut 只对 F12 与 Ctrl+Shift+I/J/C/K 返回 true
         self.assertIn("if (isDevToolsShortcut(ev) || (state.started && !state.finished && isSourceShortcut(ev))) {", script)
 
+    def test_hash_now_includes_ws_url_and_hello_reports_it(self):
+        script = self.html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+        # canonicalClientSource 不再剥离 WS_URL 地址值；完整 HTML 包含 IP/端口字段参与哈希
+        start = script.index("function canonicalClientSource() {")
+        end = script.index("function bytesToHex(bytes) {")
+        body = script[start:end]
+        self.assertNotIn("WS_URL", body)
+        self.assertNotIn("html.indexOf(marker)", body)
+        self.assertIn("document.documentElement.outerHTML", body)
+        # 两处 hello 都携带 ws_url: WS_URL，供服务端按该 IP/端口字段现算期望哈希
+        self.assertEqual(script.count("ws_url: WS_URL"), 2)
+        self.assertEqual(
+            script.count('ws.send(JSON.stringify({ type: "hello", name: state.name || state.serverName, client_hash: hash, ws_url: WS_URL }));'),
+            2,
+        )
+
+    def test_screenshot_guard_client_code_and_server_controlled_state(self):
+        script = self.html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+        html_only = ('id="screenShield"', 'class="screen-shield"', "body.anti-screenshot")
+        for needle in (
+            'id="screenShield"', 'class="screen-shield"', "body.anti-screenshot",
+            "preventScreenshot: false", "function isScreenshotShortcut(ev)",
+            "function applyScreenshotGuard()", "function triggerScreenshotGuard(reason)",
+            'key === "printscreen"', "ev.keyCode === 44", "Win+Shift+", "Ctrl+Shift+",
+            'type: "screenshot_attempt"', 'navigator.clipboard.writeText("")',
+            'window.addEventListener("blur"', 'window.addEventListener("focus"',
+            'document.addEventListener("visibilitychange"', 'document.addEventListener("copy"',
+            'document.addEventListener("cut"', 'document.body.classList.toggle("anti-screenshot", on)',
+            "if (typeof msg.prevent_screenshot === \"boolean\")",
+            "state.preventScreenshot = msg.prevent_screenshot;",
+        ):
+            self.assertIn(needle, self.html if needle in html_only else script, needle)
+        # 防截屏快捷键拦截在 keydown 捕获阶段，且只在服务端开关开启时生效
+        self.assertIn("if (state.preventScreenshot) {\n      var shot = isScreenshotShortcut(ev);", script)
+        self.assertIn("if (shot) {\n        ev.preventDefault();", script)
+        self.assertIn("triggerScreenshotGuard(shot);", script)
+        # 关闭时移除防截屏类与遮罩
+        self.assertIn("state.preventScreenshot = msg.prevent_screenshot;\n      applyScreenshotGuard();", script)
+
     @unittest.skipUnless(Path(NODE).is_file(), "未找到 node")
     def test_pure_js_sha256_fallback_matches_node_crypto(self):
         """把模板里的纯 JS SHA-256 回退实现抽出来，用 Node 对多种输入与 Node 内置 crypto 的结果比对。"""
@@ -257,6 +304,75 @@ class ServerHashVerificationTests(unittest.TestCase):
         self.svc = ExamService(expected_client_hash=self.expected)
         self.svc.start_exam([{"id": 1, "question": "q", "options": ["a", "b"], "answer": "a", "explanation": ""}], 5)
         self.svc.client_connected("c1", "10.0.0.5")
+
+    def test_dynamic_provider_hashes_ip_field_from_reported_ws_url(self):
+        """新逻辑：不去掉 IP 字段；服务端按 hello 上报的 ws_url 用模板现算哈希并比对。"""
+        provider = make_expected_hash_provider()
+        url = "ws://192.168.1.20:7891"
+        good = client_expected_hash(url)
+        self.assertEqual(provider(url), good)
+        svc = ExamService(expected_hash_provider=provider)
+        svc.client_connected("c1", "10.0.0.5")
+        hs = svc.handle("c1", "10.0.0.5", {"type": "hello", "name": "张三", "client_hash": good, "ws_url": url})[0][1]
+        self.assertEqual((hs["type"], hs["name"]), ("handshake", "张三"))
+        self.assertTrue(svc.sessions["c1"].verified)
+        self.assertFalse(svc.sessions["c1"].tampered)
+
+    def test_dynamic_provider_rejects_wrong_ip_field_hash_or_invalid_ws_url(self):
+        provider = make_expected_hash_provider()
+        url = "ws://192.168.1.20:7891"
+        other_url = "ws://192.168.1.21:7891"
+        other_port = "ws://192.168.1.20:7892"
+        good = client_expected_hash(url)
+        self.assertNotEqual(good, client_expected_hash(other_url))
+        self.assertNotEqual(good, client_expected_hash(other_port))
+        cases = [
+            # IP 字段（ws_url）与哈希不是同一地址现算出来的：拒绝
+            {"type": "hello", "client_hash": client_expected_hash(other_url), "ws_url": url},
+            {"type": "hello", "client_hash": good, "ws_url": other_url},
+            {"type": "hello", "client_hash": client_expected_hash(other_port), "ws_url": url},
+            # 非法 ws_url 类型/协议
+            {"type": "hello", "client_hash": good, "ws_url": 123},
+            {"type": "hello", "client_hash": good, "ws_url": "http://192.168.1.20:7891"},
+            {"type": "hello", "client_hash": good, "ws_url": ["ws://192.168.1.20:7891"]},
+            # 缺哈希
+            {"type": "hello", "ws_url": url},
+        ]
+        for msg in cases:
+            with self.subTest(msg=msg):
+                svc = ExamService(expected_hash_provider=provider)
+                svc.client_connected("c1", "10.0.0.5")
+                out = svc.handle("c1", "10.0.0.5", msg)
+                self.assertEqual(out[0][1].get("code"), "client_tampered")
+                self.assertTrue(svc.sessions["c1"].tampered)
+                self.assertFalse(svc.sessions["c1"].verified)
+
+    def test_dynamic_provider_accepts_template_hash_when_ws_url_missing(self):
+        """兼容不发 ws_url 的旧测试载荷：按默认地址现算哈希（真实客户端总会发送 ws_url）。"""
+        svc = ExamService(expected_hash_provider=make_expected_hash_provider())
+        svc.client_connected("c1", "10.0.0.5")
+        hs = svc.handle("c1", "10.0.0.5", {"type": "hello", "client_hash": client_expected_hash()})[0][1]
+        self.assertEqual(hs["type"], "handshake")
+        # 即使没有 ws_url，用别的地址哈希也过不了
+        svc.client_connected("c2", "10.0.0.6")
+        bad = svc.handle("c2", "10.0.0.6", {
+            "type": "hello", "client_hash": client_expected_hash("ws://192.168.1.20:7891"),
+        })[0][1]
+        self.assertEqual(bad.get("code"), "client_tampered")
+
+    def test_dynamic_provider_disabled_verify_marks_verified_only_on_match(self):
+        svc = ExamService(expected_hash_provider=make_expected_hash_provider())
+        svc.set_limits(verify_integrity=False)
+        url = "ws://192.168.1.20:7891"
+        svc.client_connected("c1", "10.0.0.5")
+        hs = svc.handle("c1", "10.0.0.5", {"type": "hello", "client_hash": "0" * 64, "ws_url": url})[0][1]
+        self.assertEqual(hs["type"], "handshake")
+        self.assertFalse(svc.sessions["c1"].verified)
+        svc.client_connected("c2", "10.0.0.6")
+        good = client_expected_hash(url)
+        hs2 = svc.handle("c2", "10.0.0.6", {"type": "hello", "client_hash": good, "ws_url": url})[0][1]
+        self.assertEqual(hs2["type"], "handshake")
+        self.assertTrue(svc.sessions["c2"].verified)
 
     def test_correct_hash_gets_handshake(self):
         out = self.svc.handle("c1", "10.0.0.5", {"type": "hello", "client_hash": self.expected})
@@ -448,7 +564,15 @@ class ServerHashVerificationTests(unittest.TestCase):
             cfg.write_text(json.dumps({"lan_ip": "127.0.0.1", "port": 7891, "files": [], "active_file": "", "initialized": True}), encoding="utf-8")
             win = MainWindow(config_path=cfg, auto_start=False)
             try:
-                self.assertEqual(win.service.expected_client_hash, client_expected_hash())
+                # 不再写死/预计算固定哈希：服务端持有按 ws_url 现算哈希的 provider
+                self.assertIsNone(win.service.expected_client_hash)
+                self.assertIsNotNone(win.service.expected_hash_provider)
+                self.assertTrue(win.service.verify_active())
+                url = "ws://192.168.1.20:7891"
+                self.assertEqual(win.service.expected_hash_provider(url), client_expected_hash(url))
+                self.assertEqual(win.service.expected_hash_provider(""), client_expected_hash())
+                # 不同 IP 字段现算出不同哈希
+                self.assertNotEqual(win.service.expected_hash_provider(url), client_expected_hash("ws://192.168.1.21:7891"))
             finally:
                 win.bridge.stop()
                 win.close()
@@ -1007,8 +1131,8 @@ class RealWebSocketIntegrityTests(unittest.TestCase):
         # 唯一一行有效记录属于原版客户端；被拒的篡改会话没有占用次数
         self.assertIn("张三", [self.win.table.item(r, 0).text() for r in range(self.win.table.rowCount())])
 
-    def test_tampered_client_during_answering_does_not_break_or_take_over_attempt(self):
-        """回归：原版客户端答题中，篡改客户端从同 IP 连入被拒后，原版连接仍保持已认证/已计次状态。"""
+    def test_second_client_during_answering_rejected_and_does_not_break_active_attempt(self):
+        """原版客户端答题中，同 IP 第二个（此处为篡改）客户端被自动拒绝为重复连接后，原版连接不受影响。"""
         self.win.max_attempts_spin.setValue(1)
         self.win.block_tampered_check.setChecked(False)   # 只检验篡改连接不影响已连原版客户端
 
@@ -1020,8 +1144,11 @@ class RealWebSocketIntegrityTests(unittest.TestCase):
                 ack = json.loads(good.recv(timeout=5))
                 assert ack["type"] == "name_ack" and ack["remaining_attempts"] == 0, ack
                 with connect(f"ws://127.0.0.1:{self.port}", open_timeout=5) as bad:
-                    bad.send(json.dumps({"type": "hello", "client_hash": "bad"}))
-                    self._assert_rejected(bad)
+                    msg = json.loads(bad.recv(timeout=5))
+                    self.assertEqual(msg, {"type": "error", "message": DUPLICATE_CLIENT, "code": DUPLICATE_CLIENT_CODE})
+                    with self.assertRaises(ConnectionClosed) as ctx:
+                        bad.recv(timeout=5)
+                    self.assertEqual(ctx.exception.rcvd.code if ctx.exception.rcvd else None, 1008)
                 # 原版连接不受影响
                 good.send(json.dumps({"type": "get_question", "index": 1}))
                 q = json.loads(good.recv(timeout=5))
@@ -1030,10 +1157,11 @@ class RealWebSocketIntegrityTests(unittest.TestCase):
         self._run_worker(client)
         sessions = self.win.service.sessions
         self.assertEqual(self.win.service.ip_attempts, {"127.0.0.1": 1})
-        evil = [s for s in sessions.values() if s.tampered]
-        self.assertEqual(len(evil), 1)
-        self.assertFalse(evil[0].attempt_counted)   # 没有继承/保留计次
-        good = [s for s in sessions.values() if s.verified and not s.tampered]
+        dup = [s for s in sessions.values() if s.duplicate_rejected]
+        self.assertEqual(len(dup), 1)
+        self.assertFalse(dup[0].tampered)
+        self.assertFalse(dup[0].attempt_counted)   # 没有继承/保留计次
+        good = [s for s in sessions.values() if s.verified and not s.duplicate_rejected]
         self.assertEqual(len(good), 1)
         self.assertTrue(good[0].attempt_counted)
         self.assertIsNotNone(good[0].started_at)

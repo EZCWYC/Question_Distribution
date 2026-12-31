@@ -159,6 +159,33 @@ async function answerAll(cdp, total) {
   await waitFor(cdp, "!document.getElementById('explainOverlay').classList.contains('show')", 5000, "解析层关闭");
   log("关闭解析层  ok");
 
+  // 老师开始新一轮后直接停止考试（学生未点击“开始答题”）：查看解析应全部为“（未作答）”，
+  // 不能把上一轮的答案/结果残留到新一轮。
+  const start2 = await fetch(startCallback, { method: "POST" });
+  if (!start2.ok) throw new Error("通知服务端开始新一轮失败: " + start2.status);
+  await waitFor(cdp, "document.getElementById('welcome').style.display !== 'none' && document.getElementById('welcomeNotice').textContent.includes('老师已开始新一轮考试')", 10000, "新一轮回到欢迎页");
+  const stop2 = await fetch(stopCallback, { method: "POST" });
+  if (!stop2.ok) throw new Error("通知服务端停止新一轮失败: " + stop2.status);
+  await waitFor(cdp, "document.getElementById('examOverlay').classList.contains('show') && !document.getElementById('examExplainBtn').classList.contains('hide')", 10000, "新一轮停止后出现查看解析入口");
+  await cdp.eval("document.getElementById('examExplainBtn').click()");
+  await waitFor(cdp, "document.getElementById('explainOverlay').classList.contains('show')", 10000, "新一轮解析覆盖层显示");
+  const freshRound = await cdp.eval(`(() => {
+    const items = Array.from(document.querySelectorAll('#explainList .explain-item'));
+    return {
+      count: items.length,
+      mine: items.map((el) => {
+        const b = el.querySelector('.explain-row.mine b');
+        return b ? b.textContent : '';
+      }),
+      rows: items.map((el) => el.innerText),
+    };
+  })()`);
+  if (freshRound.count !== expectTotal) throw new Error("新一轮解析题数异常: " + JSON.stringify(freshRound));
+  if (!freshRound.mine.every((v) => v === "（未作答）")) {
+    throw new Error("新一轮未开始答题，查看解析应全部显示（未作答），不能残留上一轮答案: " + JSON.stringify(freshRound));
+  }
+  log("新一轮未开始答题：停止后查看解析全部显示（未作答），不残留上一轮答案  ok");
+
   log("ALL_EXPLANATION_CHECKS_PASSED");
   ws.close();
   process.exit(0);

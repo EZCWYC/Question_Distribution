@@ -1,39 +1,33 @@
 """把单文件 HTML 模板注入服务端地址与端口，生成可直接分发的客户端。
 
-同时提供客户端完整性校验所需的“规范化哈希”：
-- 客户端启动时对自身 HTML（浏览器 DOM 序列化结果）去掉 var WS_URL 的地址值后求 SHA-256，随 hello 上报；
-- 服务端对当前模板做同样处理（注入一个占位地址 → 规范化）得到期望哈希，两者不一致即判定被篡改。
+同时提供客户端完整性校验所需的哈希：
+- 客户端启动时对自身完整 HTML（含注入的 var WS_URL 服务器地址/端口字段，仅统一换行/浏览器尾部空白）求 SHA-256，随 hello 上报；
+- 服务端按 hello 上报的 ws_url（客户端 HTML 中的服务器地址字段）用当前模板现算期望哈希并比对，
+  不再去掉地址字段、也不写死固定哈希；任何脚本/样式/页面结构改动都会导致哈希不一致。
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import re
+from functools import lru_cache
 from pathlib import Path
+from typing import Callable
 
 from .paths import app_dir, generated_dir
 
 TEMPLATE_NAME = "client_template.html"
-
-# 规范化时用于占位的地址：任何合法 ws:// 地址在去掉地址值后都得到同一结果
-_PLACEHOLDER_WS = "ws://hash-placeholder:1"
-_HASH_MARKER = 'var WS_URL = "'
+# 未显式提供 ws_url 时的默认地址（仅用于兼容旧测试/默认哈希；实际校验由 hello 上报的 ws_url 决定）
+DEFAULT_CLIENT_WS_URL = "ws://127.0.0.1:7891"
 
 
 def canonical_client_html(html: str) -> str:
-    """把 HTML 规范化成哈希输入文本：去掉 WS_URL 的地址值、统一换行为 \\n、去掉末尾空白。
+    """把 HTML 规范化成哈希输入文本：保留 WS_URL 的地址字段，仅统一换行为 \\n、去掉末尾空白。
 
     与客户端脚本里的 canonicalClientSource() 规则完全一致。
     客户端读的是 document.documentElement.outerHTML（从 <html> 开始、不含 DOCTYPE），
     所以这里也先截掉 DOCTYPE 之前的头部，保证两边哈希的是同一段文本。
     """
-    at = html.find(_HASH_MARKER)
-    if at >= 0:
-        start = at + len(_HASH_MARKER)
-        end = html.find('";', start)
-        if end >= 0:
-            # 去掉地址值与右引号，只保留左引号与分号：var WS_URL = ";
-            html = html[:start] + html[end + 1:]
     html = html.replace("\r\n", "\n").replace("\r", "\n")
     root = html.find("<html")
     if root >= 0:
@@ -41,12 +35,34 @@ def canonical_client_html(html: str) -> str:
     return html.rstrip()
 
 
-def client_expected_hash(template: str | None = None) -> str:
-    """服务端期望的客户端哈希：由模板生成（任意地址）后规范化，再求 SHA-256 十六进制。"""
+def client_expected_hash(ws_url: str = DEFAULT_CLIENT_WS_URL, template: str | None = None) -> str:
+    """按客户端 HTML 中的服务器地址字段 ws_url 现算期望哈希（包含 IP/端口字段）。
+
+    与生成该地址的客户端 HTML 规范化后求 SHA-256 完全一致；不同地址/端口生成的客户端哈希不同。
+    """
     if template is None:
         template = client_template_path().read_text(encoding="utf-8")
-    html = build_client_html(template, _PLACEHOLDER_WS)
+    html = build_client_html(template, ws_url or DEFAULT_CLIENT_WS_URL)
     return hashlib.sha256(canonical_client_html(html).encode("utf-8")).hexdigest()
+
+
+def make_expected_hash_provider(template: str | None = None) -> Callable[[str], str]:
+    """返回服务端按客户端上报的 ws_url 现算期望哈希的缓存函数。
+
+    ws_url 为空时使用默认地址（兼容不发送 ws_url 的旧测试载荷）；真实客户端始终发送自身 WS_URL。
+    """
+    template_text = template
+    if template_text is None:
+        template_text = client_template_path().read_text(encoding="utf-8")
+
+    @lru_cache(maxsize=64)
+    def _hash_for(url: str) -> str:
+        return client_expected_hash(url or DEFAULT_CLIENT_WS_URL, template_text)
+
+    def provider(ws_url: str = "") -> str:
+        return _hash_for(ws_url or DEFAULT_CLIENT_WS_URL)
+
+    return provider
 
 
 def client_template_path() -> Path:

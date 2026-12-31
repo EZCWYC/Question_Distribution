@@ -9,6 +9,12 @@ from typing import Any
 DISPLAY_ORDER_SUBMIT = "submit_time"   # 按提交时间：测试完成的人在前，最先提交的排最前
 DISPLAY_ORDER_SCORE = "score"          # 按成绩：测试完成的人在前，最高分排最前
 DISPLAY_ORDER_MODES = (DISPLAY_ORDER_SUBMIT, DISPLAY_ORDER_SCORE)
+DEFAULT_REASON_PRESETS = [
+    "检测到异常行为",
+    "请遵守考试纪律",
+    "网络异常，请重新连接",
+    "老师临时处理",
+]
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "lan_ip": "",              # 保存的本机内网 IP，用于生成客户端
@@ -21,7 +27,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "show_explanation_when_attempts_exhausted": False,  # 次数用完后是否允许查看解析
     "client_integrity_check": True,   # 是否开启客户端完整性校验（连接时校验客户端哈希）
     "block_tampered_reconnect": True,  # 检测到篡改后本轮考试禁止该 IP 再次连接
+    "prevent_screenshot": False,      # 是否开启客户端防截屏（拦截截屏快捷键/失焦遮罩，可随时开关）
     "display_order": DISPLAY_ORDER_SUBMIT,  # 客户端列表显示顺序：submit_time（按提交时间）/ score（按成绩）
+    "reason_presets": list(DEFAULT_REASON_PRESETS),  # 右键操作“原因”输入框的预设列表（可新增/删除）
     "files": [],               # 最近一次扫描 questions 文件夹得到的题目文件（运行时自动生成，无需手填）
     "active_file": "",         # 当前选中的题目文件（仅记住上次选择；文件不存在时自动回退到第一份）
     "initialized": False,      # 是否已完成首次初始化
@@ -77,8 +85,23 @@ def load_config(path: str | Path) -> dict[str, Any]:
     )
     cfg["client_integrity_check"] = bool(raw.get("client_integrity_check", True))
     cfg["block_tampered_reconnect"] = bool(raw.get("block_tampered_reconnect", True))
+    cfg["prevent_screenshot"] = bool(raw.get("prevent_screenshot", False))
     order = raw.get("display_order")
     cfg["display_order"] = order if order in DISPLAY_ORDER_MODES else DISPLAY_ORDER_SUBMIT
+    raw_presets = raw.get("reason_presets")
+    if isinstance(raw_presets, list):
+        presets: list[str] = []
+        seen_presets: set[str] = set()
+        for item in raw_presets:
+            if not isinstance(item, str):
+                continue
+            text = item.strip()
+            if text and text not in seen_presets and len(text) <= 200:
+                seen_presets.add(text)
+                presets.append(text)
+        cfg["reason_presets"] = presets[:50]
+    else:
+        cfg["reason_presets"] = list(DEFAULT_REASON_PRESETS)
     if isinstance(raw.get("files"), list):
         cfg["files"] = [str(x) for x in raw["files"] if isinstance(x, str) and x.strip()]
     if isinstance(raw.get("active_file"), str):

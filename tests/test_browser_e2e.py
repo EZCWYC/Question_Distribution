@@ -18,6 +18,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -29,6 +30,7 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
 from app.client_builder import generate_client
+from app.config import load_config
 from app.ui import MainWindow
 from tests.test_qt_e2e import free_port
 
@@ -376,7 +378,8 @@ class BrowserE2ETests(unittest.TestCase):
         self.assertFalse(self.win.btn_exam.text() == "开始考试")
 
     def test_real_browser_explanation_after_exam(self):
-        """考试结束后查看解析：进行中不显示入口；结束后可看题目、答案正误与解析。"""
+        """考试结束后查看解析：进行中不显示入口；结束后可看题目、答案正误与解析；
+        老师开始新一轮后直接停止（学生未点击开始）再查看解析，应全部显示（未作答）。"""
         events, urls = self._run_callback_server({"/start": "start", "/stop": "stop"})
         self.win.explain_check.setChecked(True)
         cdp_port = self._launch_edge()
@@ -387,9 +390,13 @@ class BrowserE2ETests(unittest.TestCase):
             {"start": lambda: self.win.btn_exam.click(), "stop": lambda: self.win.btn_exam.click()},
         )
         self.assertFalse(self.win.service.state.running)
+        self.assertTrue(self.win.service.state.has_started)
         s = list(self.win.service.sessions.values())[-1]
-        self.assertTrue(s.finished)
-        self.assertEqual(s.score, EXPECTED_SCORE)
+        # 最后一轮老师开始后立即停止、学生没有开始作答：会话已被新一轮重置，没有残留上一轮答案
+        self.assertFalse(s.finished)
+        self.assertFalse(s.attempt_counted)
+        self.assertEqual((s.score, s.answered), (0, 0))
+        self.assertEqual(self.win.service.ip_last_answers, {})
 
     def test_real_browser_explanation_before_exam_start(self):
         """回归：已开启“考试结束后查看解析”，但老师尚未点“开始考试”——客户端不显示入口、直连服务端也拒绝。
@@ -407,7 +414,8 @@ class BrowserE2ETests(unittest.TestCase):
             "browser_explanation_before_exam_e2e.js",
             [
                 str(cdp_port), self.html_path.as_uri(), "张三", "5",
-                f"ws://127.0.0.1:{self.port}", client_expected_hash(), urls["start"], urls["stop"],
+                f"ws://127.0.0.1:{self.port}", client_expected_hash(f"ws://127.0.0.1:{self.port}"),
+                urls["start"], urls["stop"],
             ],
             events,
             {"start": lambda: self.win.btn_exam.click(), "stop": lambda: self.win.btn_exam.click()},
@@ -534,16 +542,263 @@ class BrowserE2ETests(unittest.TestCase):
         # 服务端表格合并为一行，显示最后状态
         self.assertEqual(self.win.table.rowCount(), 1)
 
+    def test_real_browser_teacher_actions(self):
+        """真实浏览器验证右键操作的客户端界面：发送消息 / 立即交卷 / 断开重连扣次回主界面 / 重连后仍可操作 / 临时与永久封禁 / 解除封禁后尝试重连。"""
+        events, urls = self._run_callback_server({
+            "/start": "start", "/message": "message", "/force_submit": "force_submit",
+            "/new_round": "new_round", "/disconnect": "disconnect", "/after_reconnect": "after_reconnect",
+            "/temp_ban": "temp_ban",
+            "/unban_temp": "unban_temp", "/temp_ban2": "temp_ban2", "/new_round2": "new_round2",
+            "/perm_ban": "perm_ban", "/unban_perm": "unban_perm",
+        })
+        cdp_port = self._launch_edge()
+        win = self.win
+        svc = win.service
+        win.max_attempts_spin.setValue(5)   # 同一 IP 最多 5 次：可观察断开重连扣 1 次
+        snapshot: dict = {}
+        infos: list = []
+        warnings: list = []
+
+        def current_cid() -> str:
+            cands = [
+                s for s in svc.sessions.values()
+                if s.connected and not getattr(s, "duplicate_rejected", False) and not getattr(s, "ban_kind", "")
+            ]
+            return cands[-1].client_id
+
+        def displayed_cid() -> str:
+            """取客户端列表里 127.0.0.1 那一行当前对应的会话 id（模拟老师右键列表行）。"""
+            win.refresh_table()
+            for row in range(win.table.rowCount()):
+                if win.table.item(row, 1).text() == "127.0.0.1":
+                    return win._row_ids[row]
+            raise AssertionError("客户端列表里找不到 127.0.0.1")
+
+        reasons = {
+            "断开连接": "去走廊考试",
+            "立即交卷": "请立即交卷测试",
+            "临时封禁该ip": "临时封禁测试",
+            "封禁该ip": "永久封禁测试",
+        }
+
+        def fake_ask(title, heading, label, default, confirm="确定"):
+            return True, reasons.get(title, "测试原因")
+
+        win._ask_reason = fake_ask
+        win._ask_message = lambda label: (True, "请认真作答")
+
+        def h_message() -> None:
+            win._action_send_message(current_cid())
+
+        def h_force_submit() -> None:
+            win._action_force_submit_client(current_cid())
+
+        def h_disconnect() -> None:
+            cid = current_cid()
+            snapshot["attempts_before_disconnect"] = svc.ip_attempts.get("127.0.0.1", 0)
+            snapshot["remaining_before_disconnect"] = svc.remaining_attempts("127.0.0.1")
+            win._action_disconnect_client(cid)
+
+        def h_after_reconnect() -> None:
+            cid = displayed_cid()
+            row_idx = win._row_ids.index(cid)
+            view = [win.table.item(row_idx, c).text() for c in range(10)]
+            snapshot["row_after_reconnect"] = (view[0], view[3])
+            session = svc.sessions.get(cid)
+            snapshot["row_cid_connected"] = bool(session and session.connected)
+            # 用列表行拿到的 id 发送消息：应发给重连后的在线会话，不应提示离线
+            win._ask_message = lambda label: (True, "重连成功")
+            win._action_send_message(cid)
+            snapshot["after_reconnect_feedback"] = infos[-1][1] if infos else ""
+
+        def h_temp_ban() -> None:
+            cid = displayed_cid()
+            row_idx = win._row_ids.index(cid)
+            view = [win.table.item(row_idx, c).text() for c in range(10)]
+            snapshot["row_before_temp_ban"] = (view[0], view[3], view[4])
+            snapshot["resolved_cid_before_ban"] = win._resolve_action_cid(cid)
+            resolved = snapshot["resolved_cid_before_ban"]
+            snapshot["resolved_cid_connected"] = bool(resolved and svc.sessions[resolved].connected)
+            snapshot["temp_row_cid"] = cid
+            snapshot["temp_cid"] = cid
+            snapshot["attempts_after_restart"] = svc.ip_attempts.get("127.0.0.1", 0)
+            snapshot["remaining_after_restart"] = svc.remaining_attempts("127.0.0.1")
+            snapshot["remaining_before_temp_ban"] = svc.remaining_attempts("127.0.0.1")
+            win._action_ban_client(cid, False)
+
+        def h_new_round() -> None:
+            snapshot["last_score_after_force"] = svc.ip_last_scores.get("127.0.0.1")
+            win.btn_exam.click()  # 停止当前轮（本轮结束，临时封禁解除）
+            win.btn_exam.click()  # 重新开始新一轮
+
+        def h_unban_temp() -> None:
+            win._action_unban_client(snapshot["temp_cid"], False)
+
+        def h_temp_ban2() -> None:
+            cid = displayed_cid()
+            snapshot["temp_cid2"] = cid
+            win._action_ban_client(cid, False)
+
+        def h_new_round2() -> None:
+            win.btn_exam.click()
+            win.btn_exam.click()
+
+        def h_perm_ban() -> None:
+            cid = displayed_cid()
+            snapshot["perm_cid"] = cid
+            win._action_ban_client(cid, True)
+
+        def h_unban_perm() -> None:
+            win._action_unban_client(snapshot["perm_cid"], True)
+
+        def record_info(parent, title, text):
+            infos.append((title, text))
+
+        def record_warning(parent, title, text):
+            warnings.append((title, text))
+
+        with mock.patch("app.ui.QMessageBox.information", side_effect=record_info), \
+             mock.patch("app.ui.QMessageBox.warning", side_effect=record_warning):
+            self._run_node_script(
+                "browser_teacher_actions_e2e.js",
+                [
+                    str(cdp_port), self.html_path.as_uri(), "张三", "5",
+                    urls["start"], urls["message"], urls["force_submit"], urls["new_round"],
+                    urls["disconnect"], urls["after_reconnect"], urls["temp_ban"], urls["unban_temp"],
+                    urls["temp_ban2"], urls["new_round2"], urls["perm_ban"], urls["unban_perm"],
+                ],
+                events,
+                {
+                    "start": lambda: win.btn_exam.click(),
+                    "message": h_message,
+                    "force_submit": h_force_submit,
+                    "new_round": h_new_round,
+                    "disconnect": h_disconnect,
+                    "after_reconnect": h_after_reconnect,
+                    "temp_ban": h_temp_ban,
+                    "unban_temp": h_unban_temp,
+                    "temp_ban2": h_temp_ban2,
+                    "new_round2": h_new_round2,
+                    "perm_ban": h_perm_ban,
+                    "unban_perm": h_unban_perm,
+                },
+                timeout=150,
+            )
+        self.assertEqual(snapshot.get("last_score_after_force"), 5)
+        # 断开连接后重连：扣除 1 次测试次数（剩余 4 → 3），并从头重新开始
+        self.assertEqual(snapshot.get("attempts_before_disconnect"), 1)
+        self.assertEqual(snapshot.get("remaining_before_disconnect"), 4)
+        # 重连回到主界面：列表立刻显示姓名/等待开始，行指向在线会话，发送消息/封禁均不提示离线
+        self.assertEqual(snapshot.get("row_after_reconnect"), ("张三", "等待开始"))
+        self.assertTrue(snapshot.get("row_cid_connected"))
+        self.assertEqual(snapshot.get("after_reconnect_feedback"), "消息发送成功")
+        self.assertEqual(snapshot.get("row_before_temp_ban"), ("张三", "等待开始", "—"))
+        self.assertEqual(snapshot.get("resolved_cid_before_ban"), snapshot.get("temp_row_cid"))
+        self.assertTrue(snapshot.get("resolved_cid_connected"))
+        self.assertEqual(warnings, [])
+        self.assertEqual(snapshot.get("attempts_after_restart"), 2)
+        self.assertEqual(snapshot.get("remaining_after_restart"), 3)
+        self.assertEqual(snapshot.get("remaining_before_temp_ban"), 3)
+        # 临时封禁在新一轮开始后已解除；永久封禁在测试末尾已被老师解除
+        self.assertEqual(svc.ip_temp_bans, {})
+        self.assertEqual(svc.ip_permanent_bans, {})
+
+    def test_real_browser_screenshot_guard_toggle_and_detection(self):
+        """真实浏览器：服务端开关实时控制客户端防截屏——快捷键拦截/遮罩/禁止复制/触发计数，关闭后解除。"""
+        events, urls = self._run_callback_server({
+            "/start": "start", "/enable_guard": "enable_guard", "/disable_guard": "disable_guard",
+        })
+        cdp_port = self._launch_edge()
+        win = self.win
+        svc = win.service
+        self.assertFalse(win.screenshot_check.isChecked())
+        self.assertFalse(svc.state.prevent_screenshot)
+        self._run_node_script(
+            "browser_screenshot_guard_e2e.js",
+            [
+                str(cdp_port), self.html_path.as_uri(), "张三",
+                urls["start"], urls["enable_guard"], urls["disable_guard"],
+            ],
+            events,
+            {
+                "start": lambda: win.btn_exam.click(),
+                "enable_guard": lambda: win.screenshot_check.setChecked(True),
+                "disable_guard": lambda: win.screenshot_check.setChecked(False),
+            },
+            timeout=150,
+        )
+        # 关闭后配置、服务与开关均已恢复，客户端触发记录不再增加
+        self.assertFalse(win.screenshot_check.isChecked())
+        self.assertFalse(svc.state.prevent_screenshot)
+        self.assertIs(load_config(self.cfg_path)["prevent_screenshot"], False)
+        s = list(svc.sessions.values())[-1]
+        # 开启期间：PrintScreen(1) + Ctrl+Shift+S(1) + Win+Shift+S(1) + 复制(1) + 剪切(1) = 5 次上报；关闭后 PrintScreen 不再记录
+        self.assertEqual((s.screenshot_attempts, s.last_screenshot_method), (5, "剪切内容"))
+        self.assertIn("已关闭客户端防截屏", win.statusBar().currentMessage())
+
+    def test_real_browser_duplicate_client_rejected(self):
+        """真实浏览器：一个客户端测试中，同 IP 再开第二个客户端被自动拒绝；第一个进度不受影响。"""
+        events, urls = self._run_callback_server({"/start": "start"})
+        cdp_port = self._launch_edge()
+        self._run_node_script(
+            "browser_duplicate_client_e2e.js",
+            [str(cdp_port), self.html_path.as_uri(), "张三", "5", urls["start"]],
+            events,
+            {"start": lambda: self.win.btn_exam.click()},
+        )
+        self.assertTrue(self.win.service.state.running)
+        self.win.refresh_table()
+        self.assertEqual(self.win.table.rowCount(), 1)
+        row = [self.win.table.item(0, c).text() for c in range(5)]
+        self.assertEqual((row[0], row[2], row[3]), ("张三", "3/5", "答题中"))
+        self.assertIn("在线客户端 1 人", self.win.dash_sub.text())
+        self.assertIn("正在测试人数：1 人", self.win.dash_title.text())
+        dups = [s for s in self.win.service.sessions.values() if s.duplicate_rejected]
+        self.assertEqual(len(dups), 1)
+        self.assertFalse(dups[0].connected)
+        legit = [s for s in self.win.service.sessions.values() if not s.duplicate_rejected]
+        self.assertEqual(len(legit), 1)
+        self.assertEqual((legit[0].name, legit[0].current_index, legit[0].attempt_counted), ("张三", 3, True))
+
+    def test_real_browser_stop_autosubmit_and_table_status(self):
+        """答题中老师停止考试：客户端立刻提交当前已选答案（含当前题），服务端结算分数，列表状态为“已结束”。"""
+        events, urls = self._run_callback_server({"/start": "start", "/stop": "stop"})
+        cdp_port = self._launch_edge()
+        self._run_node_script(
+            "browser_stop_autosubmit_e2e.js",
+            [str(cdp_port), self.html_path.as_uri(), "张三", "5", urls["start"], urls["stop"]],
+            events,
+            {"start": lambda: self.win.btn_exam.click(), "stop": lambda: self.win.btn_exam.click()},
+        )
+        self.assertFalse(self.win.service.state.running)
+        s = list(self.win.service.sessions.values())[-1]
+        self.assertTrue(s.finished)
+        self.assertFalse(s.timed_out)
+        self.assertEqual((s.correct, s.score, s.answered), (3, 15, 3))
+        self.assertEqual(sorted(s.answers), sorted([q["id"] for q in self.win._questions[:3]]))
+        self.assertEqual(self.win.service.ip_last_scores.get("127.0.0.1"), 15)
+        self.win.refresh_table()
+        row = [self.win.table.item(0, c).text() for c in range(10)]
+        self.assertEqual(row[0], "张三")
+        self.assertEqual(row[3], "已结束")
+        self.assertEqual(row[4], "分数：15")
+        self.assertEqual((row[5], row[6]), ("3", "5"))
+        self.assertNotEqual(row[8], "—")
+        self.assertRegex(row[9], r"^\d{2}:\d{2}$")
+        rec = self.win._grade_records()[0]
+        self.assertEqual((rec.status, rec.score, rec.correct, rec.total), ("已结束", 15, 3, 5))
+
     def test_real_browser_integrity_tamper_then_disable(self):
         """真实浏览器：先输入姓名 → 再上报姓名+哈希；篡改页面被拒、提示并断开、不重连；
         本轮被封禁的 IP 再次打开页面时显示“此ip因篡改客户端被封禁 / 请联系老师”；关闭校验并开始新一轮后放行。"""
         from app.client_builder import build_client_html, client_template_path, client_expected_hash, canonical_client_html
 
         # 生成一份被篡改的客户端（改了可见文案 → 哈希与服务端期望不一致；地址字段仍正常）
-        html = build_client_html(client_template_path().read_text(encoding="utf-8"), f"ws://127.0.0.1:{self.port}")
+        ws_url = f"ws://127.0.0.1:{self.port}"
+        html = build_client_html(client_template_path().read_text(encoding="utf-8"), ws_url)
         tampered = html.replace("考试未开始", "考试开始（已被修改）", 1)
         self.assertNotEqual(canonical_client_html(tampered), canonical_client_html(html))
-        self.assertNotEqual(canonical_client_html(tampered), client_expected_hash())
+        self.assertNotEqual(canonical_client_html(tampered), client_expected_hash(ws_url))
         tampered_dir = Path(self.tmp.name) / "tampered"
         tampered_dir.mkdir()
         tampered_path = tampered_dir / "client_tampered.html"
@@ -590,7 +845,7 @@ class BrowserE2ETests(unittest.TestCase):
             try:
                 proc = subprocess.run(
                     [NODE, str(ROOT / "tests" / "browser_integrity_e2e.js"), str(cdp_port),
-                     tampered_path.as_uri(), STUDENT, callback_url, client_expected_hash()],
+                     tampered_path.as_uri(), STUDENT, callback_url, client_expected_hash(ws_url), ws_url],
                     capture_output=True, timeout=120, encoding="utf-8", errors="replace",
                 )
                 outcome["stdout"] = proc.stdout
