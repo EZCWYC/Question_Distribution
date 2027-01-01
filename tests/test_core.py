@@ -1094,11 +1094,11 @@ class TeacherClientActionTests(unittest.TestCase):
             "action": "disconnect",
             "title": "老师已断开连接",
             "reason": DEFAULT_DISCONNECT_REASON,
-            "detail": f"{DEFAULT_DISCONNECT_REASON}\n你可以点击“重新连接”重新开始测试，或联系老师。",
+            "detail": f"原因：{DEFAULT_DISCONNECT_REASON}\n你可以点击“重新连接”重新开始测试，或联系老师。",
         })
         custom = self.svc.teacher_disconnect_payload(" 去隔壁教室 ")
         self.assertEqual((custom["reason"], custom["detail"]), (
-            "去隔壁教室", "去隔壁教室\n你可以点击“重新连接”重新开始测试，或联系老师。",
+            "去隔壁教室", "原因：去隔壁教室\n你可以点击“重新连接”重新开始测试，或联系老师。",
         ))
         # 老师断开：正在进行的测试立刻结束；本次次数已在开始时计入，重连不继承旧进度、也不再额外扣次数
         self.svc.teacher_disconnect("c1", "去隔壁教室")
@@ -1220,6 +1220,190 @@ class TeacherClientActionTests(unittest.TestCase):
         self.assertTrue(s3.attempt_counted)
         self.assertIsNotNone(s3.started_at)
 
+    def test_exit_reenter_then_start_new_attempt_resets_timer_and_counts_again(self):
+        """退出客户端重进后点击“开始答题”：按新一次测试重新计次，并从完整时限重新计时（不沿用上次剩余）。"""
+        svc = ExamService()
+        svc.set_limits(max_attempts_per_ip=4, max_exam_minutes=2)
+        svc.start_exam(SAMPLE, 5)
+        t0 = 1000.0
+        svc.client_connected("c1", "10.0.0.5")
+        svc.handle("c1", "10.0.0.5", {"type": "hello", "name": "张三"}, now=t0)
+        svc.handle("c1", "10.0.0.5", {"type": "set_name", "name": "张三", "new_attempt": True}, now=t0)
+        svc.handle("c1", "10.0.0.5", {"type": "get_question", "index": 1}, now=t0 + 1)
+        s1 = svc.sessions["c1"]
+        self.assertEqual((svc.ip_attempts["10.0.0.5"], svc.remaining_seconds(s1, t0 + 40)), (1, 80))
+        # 退出客户端（连接断开），重新打开页面：新连接继承的是上次未完成的作答
+        svc.client_disconnected("c1")
+        svc.client_connected("c2", "10.0.0.5")
+        hs = svc.handle("c2", "10.0.0.5", {"type": "hello"}, now=t0 + 40)[0][1]
+        self.assertEqual(hs["type"], "handshake")
+        s2 = svc.sessions["c2"]
+        self.assertTrue(s2.inherited_attempt)
+        self.assertEqual((s2.started_at, s2.current_index), (t0, 1))
+        # 重新点击“开始答题”（new_attempt）：作为新的一次测试，次数再 -1，计时从头开始
+        ack = svc.handle(
+            "c2", "10.0.0.5", {"type": "set_name", "name": "张三", "new_attempt": True}, now=t0 + 45
+        )[0][1]
+        self.assertEqual((ack["type"], ack["used_attempts"], ack["remaining_attempts"]), ("name_ack", 2, 2))
+        self.assertEqual(s2.started_at, t0 + 45)
+        self.assertFalse(s2.inherited_attempt)
+        self.assertEqual((s2.current_index, s2.answered, s2.attempt_counted), (0, 0, True))
+        self.assertEqual(svc.remaining_seconds(s2, t0 + 45), 120)  # 完整 2 分钟，而不是上次剩下的 80 秒
+        self.assertEqual(svc.handle("c2", "10.0.0.5", {"type": "get_count"}, now=t0 + 46)[0][1]["remaining_seconds"], 119)
+        # 同一页面的普通网络重连（不带 new_attempt）仍继续当前测试与计时，不额外计次
+        svc.client_disconnected("c2")
+        svc.client_connected("c3", "10.0.0.5")
+        hs3 = svc.handle("c3", "10.0.0.5", {"type": "hello"}, now=t0 + 50)[0][1]
+        self.assertEqual(hs3["type"], "handshake")
+        s3 = svc.sessions["c3"]
+        self.assertEqual((s3.started_at, svc.ip_attempts["10.0.0.5"]), (t0 + 45, 2))
+        self.assertEqual(svc.remaining_seconds(s3, t0 + 55), 110)
+
+    def test_teacher_add_attempts_bonus_and_consumption(self):
+        svc = ExamService()
+        svc.set_limits(max_attempts_per_ip=1)
+        svc.start_exam(SAMPLE, 5)
+        t0 = 1000.0
+        svc.client_connected("c1", "10.0.0.5")
+        svc.handle("c1", "10.0.0.5", {"type": "hello", "name": "张三"}, now=t0)
+        svc.handle("c1", "10.0.0.5", {"type": "set_name", "name": "张三", "new_attempt": True}, now=t0)
+        self.assertEqual((svc.ip_attempts["10.0.0.5"], svc.remaining_attempts("10.0.0.5")), (1, 0))
+        # 剩余 0 次时老师增加 2 次 → 剩余 2 次
+        self.assertTrue(svc.teacher_add_attempts("c1", 2))
+        self.assertEqual(svc.remaining_attempts("10.0.0.5"), 2)
+        # 交卷后连续重测：先用基础次数之外的 bonus；每次开始消耗 1 次
+        answers = [{"id": q["id"], "answer": q["answer"]} for q in SAMPLE]
+        svc.handle("c1", "10.0.0.5", {"type": "submit", "answers": answers}, now=t0 + 5)
+        r1 = svc.handle("c1", "10.0.0.5", {"type": "retest"}, now=t0 + 10)[0][1]
+        self.assertEqual((r1["type"], r1["remaining_attempts"]), ("retest_ack", 1))
+        self.assertEqual(svc.ip_attempts["10.0.0.5"], 2)
+        svc.handle("c1", "10.0.0.5", {"type": "submit", "answers": answers}, now=t0 + 15)
+        r2 = svc.handle("c1", "10.0.0.5", {"type": "retest"}, now=t0 + 20)[0][1]
+        self.assertEqual((r2["type"], r2["remaining_attempts"]), ("retest_ack", 0))
+        self.assertEqual(svc.ip_attempts["10.0.0.5"], 3)
+        svc.handle("c1", "10.0.0.5", {"type": "submit", "answers": answers}, now=t0 + 25)
+        blocked = svc.handle("c1", "10.0.0.5", {"type": "retest"}, now=t0 + 30)[0][1]
+        self.assertEqual(blocked["code"], "retest_limit")
+        # 立即交卷清空剩余（含 bonus）；之后老师再增加 1 次仍可恢复
+        self.assertTrue(svc.teacher_add_attempts("c1", 1))
+        self.assertEqual(svc.remaining_attempts("10.0.0.5"), 1)
+        svc.teacher_force_submit("c1", "测试")
+        self.assertEqual(svc.remaining_attempts("10.0.0.5"), 0)
+        self.assertTrue(svc.teacher_add_attempts("c1", 1))
+        self.assertEqual(svc.remaining_attempts("10.0.0.5"), 1)
+        self.assertEqual(svc.teacher_add_attempts("missing", 1), False)
+
+    def test_teacher_set_attempts_can_reduce_remaining_attempts(self):
+        svc = ExamService()
+        svc.set_limits(max_attempts_per_ip=5)
+        svc.start_exam(SAMPLE, 5)
+        t0 = 5000.0
+        svc.client_connected("c1", "10.0.0.5")
+        svc.handle("c1", "10.0.0.5", {"type": "hello", "name": "张三"}, now=t0)
+        svc.handle("c1", "10.0.0.5", {"type": "set_name", "name": "张三", "new_attempt": True}, now=t0)
+        self.assertEqual(svc.remaining_attempts("10.0.0.5"), 4)
+        # 负数减少：当前剩余 4 次，设置 -2 次 → 剩余 2 次
+        self.assertTrue(svc.teacher_add_attempts("c1", -2))
+        self.assertEqual(svc.remaining_attempts("10.0.0.5"), 2)
+        answers = [{"id": q["id"], "answer": q["answer"]} for q in SAMPLE]
+        # 开始并交卷：剩余 2 → 1 → 0
+        svc.handle("c1", "10.0.0.5", {"type": "submit", "answers": answers}, now=t0 + 5)
+        r1 = svc.handle("c1", "10.0.0.5", {"type": "retest"}, now=t0 + 10)[0][1]
+        self.assertEqual((r1["type"], r1["remaining_attempts"]), ("retest_ack", 1))
+        svc.handle("c1", "10.0.0.5", {"type": "submit", "answers": answers}, now=t0 + 15)
+        r2 = svc.handle("c1", "10.0.0.5", {"type": "retest"}, now=t0 + 20)[0][1]
+        self.assertEqual((r2["type"], r2["remaining_attempts"]), ("retest_ack", 0))
+        svc.handle("c1", "10.0.0.5", {"type": "submit", "answers": answers}, now=t0 + 25)
+        blocked = svc.handle("c1", "10.0.0.5", {"type": "retest"}, now=t0 + 30)[0][1]
+        self.assertEqual((blocked["type"], blocked["code"]), ("error", "retest_limit"))
+        # 减少超过当前剩余：最低到 0，不产生负剩余
+        self.assertTrue(svc.teacher_add_attempts("c1", -5))
+        self.assertEqual(svc.remaining_attempts("10.0.0.5"), 0)
+        # 之后再加 1 次仍可恢复
+        self.assertTrue(svc.teacher_add_attempts("c1", 1))
+        self.assertEqual(svc.remaining_attempts("10.0.0.5"), 1)
+        # 设置 0 不修改
+        self.assertTrue(svc.teacher_add_attempts("c1", 0))
+        self.assertEqual(svc.remaining_attempts("10.0.0.5"), 1)
+        # 立即交卷清空后，减少次数仍不低于 0
+        svc.teacher_force_submit("c1", "测试")
+        self.assertEqual(svc.remaining_attempts("10.0.0.5"), 0)
+        self.assertTrue(svc.teacher_add_attempts("c1", -3))
+        self.assertEqual(svc.remaining_attempts("10.0.0.5"), 0)
+        self.assertTrue(svc.teacher_add_attempts("c1", 2))
+        self.assertEqual(svc.remaining_attempts("10.0.0.5"), 2)
+        self.assertTrue(svc.teacher_add_attempts("c1", -1))
+        self.assertEqual(svc.remaining_attempts("10.0.0.5"), 1)
+
+    def test_teacher_add_time_extends_deadline_and_timeout(self):
+        svc = ExamService()
+        svc.set_limits(max_attempts_per_ip=3, max_exam_minutes=1)
+        svc.start_exam(SAMPLE, 5)
+        t0 = 2000.0
+        svc.client_connected("c1", "10.0.0.5")
+        svc.handle("c1", "10.0.0.5", {"type": "hello", "name": "张三"}, now=t0)
+        svc.handle("c1", "10.0.0.5", {"type": "set_name", "name": "张三", "new_attempt": True}, now=t0)
+        svc.handle("c1", "10.0.0.5", {"type": "get_question", "index": 1}, now=t0 + 10)
+        s = svc.sessions["c1"]
+        self.assertEqual(svc.remaining_seconds(s, t0 + 10), 50)
+        self.assertTrue(svc.teacher_add_time("c1", 2, now=t0 + 10))
+        self.assertEqual(s.extra_time_seconds, 120)
+        self.assertEqual(svc.remaining_seconds(s, t0 + 10), 170)
+        lim = svc.handle("c1", "10.0.0.5", {"type": "get_limits"}, now=t0 + 10)[0][1]
+        self.assertEqual(lim["remaining_seconds"], 170)
+        # 原截止时间 t0+60 不再超时；延后到 t0+180 才超时
+        self.assertEqual(svc.check_timeouts(now=t0 + 60), [])
+        self.assertEqual(svc.check_timeouts(now=t0 + 179), [])
+        out = svc.check_timeouts(now=t0 + 180)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0][1]["type"], "exam_timeout")
+        self.assertTrue(s.finished and s.timed_out)
+        self.assertEqual(svc.teacher_add_time("missing", 1), False)
+
+    def test_teacher_set_time_can_reduce_remaining_time(self):
+        svc = ExamService()
+        svc.set_limits(max_attempts_per_ip=3, max_exam_minutes=3)
+        svc.start_exam(SAMPLE, 5)
+        t0 = 3000.0
+        svc.client_connected("c1", "10.0.0.5")
+        svc.handle("c1", "10.0.0.5", {"type": "hello", "name": "张三"}, now=t0)
+        svc.handle("c1", "10.0.0.5", {"type": "set_name", "name": "张三", "new_attempt": True}, now=t0)
+        svc.handle("c1", "10.0.0.5", {"type": "get_question", "index": 1}, now=t0 + 1)
+        s = svc.sessions["c1"]
+        self.assertEqual(svc.remaining_seconds(s, t0 + 10), 170)
+        # 设置剩余时间为 -1 分钟：从当前剩余 2:50 减到 1:50（110 秒）
+        self.assertTrue(svc.teacher_add_time("c1", -1, now=t0 + 10))
+        self.assertEqual(svc.remaining_seconds(s, t0 + 10), 110)
+        self.assertEqual(s.extra_time_seconds, -60)
+        lim = svc.handle("c1", "10.0.0.5", {"type": "get_limits"}, now=t0 + 10)[0][1]
+        self.assertEqual(lim["remaining_seconds"], 110)
+        self.assertEqual(svc.check_timeouts(now=t0 + 119), [])
+        out = svc.check_timeouts(now=t0 + 120)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0][1]["type"], "exam_timeout")
+        self.assertTrue(s.finished and s.timed_out)
+        # 正负抵消：+2 分钟后再 -1 分钟 = 净 +1 分钟（下面用新会话验证）
+        svc2 = ExamService()
+        svc2.set_limits(max_exam_minutes=3)
+        svc2.start_exam(SAMPLE, 5)
+        t1 = 4000.0
+        svc2.client_connected("b1", "10.0.0.6")
+        svc2.handle("b1", "10.0.0.6", {"type": "hello", "name": "李四"}, now=t1)
+        svc2.handle("b1", "10.0.0.6", {"type": "set_name", "name": "李四", "new_attempt": True}, now=t1)
+        svc2.handle("b1", "10.0.0.6", {"type": "get_question", "index": 1}, now=t1 + 1)
+        b = svc2.sessions["b1"]
+        svc2.teacher_add_time("b1", -1, now=t1 + 10)   # 170 -> 110
+        svc2.teacher_add_time("b1", 2, now=t1 + 10)    # 110 -> 230
+        self.assertEqual(svc2.remaining_seconds(b, t1 + 10), 230)
+        self.assertEqual((b.finished, b.timed_out), (False, False))
+        # 未开始的会话减少时间不会变成负数偏移：之后开始仍按完整时长
+        svc2.client_connected("b2", "10.0.0.7")
+        svc2.handle("b2", "10.0.0.7", {"type": "hello", "name": "王五"}, now=t1)
+        self.assertTrue(svc2.teacher_add_time("b2", -5, now=t1))
+        self.assertEqual(svc2.sessions["b2"].extra_time_seconds, 0)
+        svc2.handle("b2", "10.0.0.7", {"type": "set_name", "name": "王五", "new_attempt": True}, now=t1 + 20)
+        self.assertEqual(svc2.remaining_seconds(svc2.sessions["b2"], t1 + 20), 180)
+
     def test_teacher_force_submit_settles_and_clears_remaining_attempts(self):
         self.svc.set_limits(max_attempts_per_ip=5)
         self.assertEqual(self.svc.remaining_attempts("10.0.0.5"), 4)
@@ -1240,7 +1424,7 @@ class TeacherClientActionTests(unittest.TestCase):
         self.assertEqual(res["teacher_title"], "老师已要求立即交卷")
         self.assertEqual(
             res["teacher_detail"],
-            DEFAULT_SUBMIT_REASON + "\n你的答卷已提交，本次成绩 5 分。请联系老师了解后续安排。",
+            "原因：" + DEFAULT_SUBMIT_REASON + "\n你的答卷已提交，本次成绩 5 分。请联系老师了解后续安排。",
         )
         self.assertFalse(self.svc.sessions["c1"].force_submit_authorized)
         self.assertTrue(self.svc.sessions["c1"].finished)
@@ -1286,9 +1470,27 @@ class TeacherClientActionTests(unittest.TestCase):
         svc.handle("c2", "10.0.0.6", {"type": "hello"})
         payload = svc.teacher_force_submit("c2", "请先交卷")
         self.assertEqual((payload["type"], payload["action"]), ("server_notice", "force_submit"))
+        self.assertTrue(payload["detail"].startswith("原因：请先交卷\n"))
         self.assertIn("请先交卷", payload["detail"])
         self.assertIn("你还没有开始答题", payload["detail"])
         self.assertEqual(svc.remaining_attempts("10.0.0.6"), 0)
+
+    def test_teacher_ban_ends_current_test_and_reconnect_returns_home_without_extra_deduction(self):
+        svc = self.svc
+        svc.set_limits(max_attempts_per_ip=5)
+        self.assertEqual(svc.ip_attempts["10.0.0.5"], 1)
+        svc.teacher_ban_ip("c1", "临时封禁", permanent=False)
+        self.assertTrue(svc.sessions["c1"].kicked_by_teacher)
+        self.assertIn("10.0.0.5", svc.ip_reconnect_restart)
+        svc.client_disconnected("c1")
+        self.assertEqual(svc.teacher_unban_ip("c1", permanent=False), "temp_ban")
+        svc.client_connected("c2", "10.0.0.5")
+        s2 = svc.sessions["c2"]
+        self.assertTrue(s2.restarted_after_disconnect)
+        self.assertEqual((s2.current_index, s2.attempt_counted, s2.name), (0, False, "张三"))
+        hs = svc.handle("c2", "10.0.0.5", {"type": "hello"})[0][1]
+        self.assertTrue(hs.get("restarted"))
+        self.assertEqual((hs["used_attempts"], hs["remaining_attempts"]), (1, 4))  # 重连不额外扣次数
 
     def test_teacher_temp_ban_until_round_end_and_permanent_ban_until_server_close(self):
         svc = self.svc
@@ -1297,6 +1499,7 @@ class TeacherClientActionTests(unittest.TestCase):
         self.assertEqual(temp_payload["reason"], DEFAULT_TEMP_BAN_REASON)
         self.assertIn("本轮考试结束前无法进入答题", temp_payload["detail"])
         self.assertIn("尝试重连", temp_payload["detail"])
+        self.assertTrue(temp_payload["detail"].startswith("原因："))
         self.assertIn("10.0.0.5", svc.ip_temp_bans)
         svc.client_disconnected("c1")
         svc.client_connected("c2", "10.0.0.5")
@@ -1314,6 +1517,7 @@ class TeacherClientActionTests(unittest.TestCase):
         self.assertEqual(perm_payload["reason"], "严重违规")
         self.assertIn("请联系老师", perm_payload["detail"])
         self.assertIn("尝试重连", perm_payload["detail"])
+        self.assertTrue(perm_payload["detail"].startswith("原因："))
         svc.start_exam(SAMPLE, 5)
         svc.reset_exam_round()
         svc.client_connected("c4", "10.0.0.5")

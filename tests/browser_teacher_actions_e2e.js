@@ -159,7 +159,7 @@ const NOTICE_TITLE = "document.getElementById('serverNoticeTitle').textContent";
     resultShown: document.getElementById('resultOverlay').classList.contains('show'),
   }))()`);
   if (forced.title !== "老师已要求立即交卷") throw new Error("立即交卷提示标题异常: " + JSON.stringify(forced));
-  if (!forced.detail.includes("请立即交卷测试") || !forced.detail.includes("本次成绩 5 分") ||
+  if (!forced.detail.startsWith("原因：请立即交卷测试\n") || !forced.detail.includes("本次成绩 5 分") ||
       !forced.detail.includes("请联系老师了解后续安排")) {
     throw new Error("立即交卷提示内容异常: " + JSON.stringify(forced));
   }
@@ -203,7 +203,7 @@ const NOTICE_TITLE = "document.getElementById('serverNoticeTitle').textContent";
     closeDisplay: getComputedStyle(document.getElementById('serverNoticeCloseBtn')).display,
     connText: document.getElementById('connText').textContent,
   }))()`);
-  if (disc.detail !== "去走廊考试\n你可以点击“重新连接”重新开始测试，或联系老师。") {
+  if (disc.detail !== "原因：去走廊考试\n你可以点击“重新连接”重新开始测试，或联系老师。") {
     throw new Error("断开连接提示副标题异常: " + JSON.stringify(disc));
   }
   if (disc.reconnectDisplay === "none") throw new Error("断开连接提示层应显示重新连接按钮");
@@ -247,6 +247,12 @@ const NOTICE_TITLE = "document.getElementById('serverNoticeTitle').textContent";
   }
   log("重连后发送消息：在线的新会话收到“来自服务端的消息:重连成功” ok");
 
+  // 先点击开始答题进入答题，再验证封禁后解除封禁重连会直接回到主界面
+  await cdp.eval("document.getElementById('startBtn').click()");
+  await waitFor(cdp, "document.getElementById('quiz').classList.contains('show')", 15000, "临时封禁前进入答题");
+  await waitFor(cdp, "document.getElementById('indexText').textContent.startsWith('第 1 / ')", 10000, "临时封禁前第 1 题");
+  log("临时封禁前先进入答题 ok");
+
   // 5) 临时封禁该ip：标题自然、显示“尝试重连”按钮（无知道了按钮）
   await notify(cb.tempBan);
   await waitFor(cdp, NOTICE_SHOW + " && " + NOTICE_TITLE + " === '你已被暂时限制连接'", 10000, "临时封禁提示层");
@@ -256,7 +262,7 @@ const NOTICE_TITLE = "document.getElementById('serverNoticeTitle').textContent";
     reconnectText: document.getElementById('serverReconnectBtn').textContent,
     closeDisplay: getComputedStyle(document.getElementById('serverNoticeCloseBtn')).display,
   }))()`);
-  if (!tempBan.detail.includes("临时封禁测试") || !tempBan.detail.includes("本轮考试结束前无法进入答题") ||
+  if (!tempBan.detail.startsWith("原因：临时封禁测试\n") || !tempBan.detail.includes("本轮考试结束前无法进入答题") ||
       !tempBan.detail.includes("尝试重连")) {
     throw new Error("临时封禁提示内容异常: " + JSON.stringify(tempBan));
   }
@@ -280,7 +286,14 @@ const NOTICE_TITLE = "document.getElementById('serverNoticeTitle').textContent";
   await cdp.eval("document.getElementById('serverReconnectBtn').click()");
   await waitFor(cdp, "!document.getElementById('serverNoticeOverlay').classList.contains('show')", 5000, "解除临时封禁后隐藏提示层");
   await waitFor(cdp, "document.getElementById('connStatus').classList.contains('online')", 15000, "解除临时封禁后尝试重连成功");
-  log("解除临时封禁：点击“尝试重连”恢复在线 ok");
+  await waitFor(cdp, "document.getElementById('welcome').style.display !== 'none' && !document.getElementById('quiz').classList.contains('show')", 10000, "解除临时封禁重连后回到主界面");
+  await waitFor(cdp, "document.getElementById('startBtn').disabled === false", 10000, "解除临时封禁重连后开始按钮可用");
+  log("解除临时封禁：点击“尝试重连”恢复在线并直接回到主界面（不继续旧答题） ok");
+
+  // 再次进入答题后再做第二次临时封禁，本轮结束/新一轮开始后自动解除
+  await cdp.eval("document.getElementById('startBtn').click()");
+  await waitFor(cdp, "document.getElementById('quiz').classList.contains('show')", 15000, "第二次临时封禁前进入答题");
+  await waitFor(cdp, "document.getElementById('indexText').textContent.startsWith('第 1 / ')", 10000, "第二次临时封禁前第 1 题");
 
   // 7) 再次临时封禁，本轮结束/新一轮开始后自动解除
   await notify(cb.tempBan2);
@@ -296,6 +309,12 @@ const NOTICE_TITLE = "document.getElementById('serverNoticeTitle').textContent";
   if (afterNewRound.startDisabled) throw new Error("新一轮开始后临时封禁解除，开始按钮应可用");
   log("临时封禁：本轮考试结束/新一轮开始后解除，重新打开可正常连接 ok");
 
+  // 先进入答题，再验证永久封禁解除后重连直接回主界面
+  await cdp.eval("document.getElementById('startBtn').click()");
+  await waitFor(cdp, "document.getElementById('quiz').classList.contains('show')", 15000, "永久封禁前进入答题");
+  await waitFor(cdp, "document.getElementById('indexText').textContent.startsWith('第 1 / ')", 10000, "永久封禁前第 1 题");
+  log("永久封禁前先进入答题 ok");
+
   // 8) 封禁该ip：标题自然、显示“尝试重连”；封禁期间尝试重连仍被拒绝，刷新也被拒绝
   await notify(cb.permBan);
   await waitFor(cdp, NOTICE_SHOW + " && " + NOTICE_TITLE + " === '你已被限制连接'", 10000, "永久封禁提示层");
@@ -305,7 +324,7 @@ const NOTICE_TITLE = "document.getElementById('serverNoticeTitle').textContent";
     reconnectText: document.getElementById('serverReconnectBtn').textContent,
     closeDisplay: getComputedStyle(document.getElementById('serverNoticeCloseBtn')).display,
   }))()`);
-  if (!permBan.detail.includes("永久封禁测试") || !permBan.detail.includes("请联系老师") ||
+  if (!permBan.detail.startsWith("原因：永久封禁测试\n") || !permBan.detail.includes("请联系老师") ||
       !permBan.detail.includes("尝试重连")) {
     throw new Error("永久封禁提示内容异常: " + JSON.stringify(permBan));
   }
@@ -336,12 +355,17 @@ const NOTICE_TITLE = "document.getElementById('serverNoticeTitle').textContent";
   await sleep(200);
   const recovered = await cdp.eval(`(() => ({
     overlayShown: document.getElementById('serverNoticeOverlay').classList.contains('show'),
+    welcomeShown: document.getElementById('welcome').style.display !== 'none',
+    quizShown: document.getElementById('quiz').classList.contains('show'),
     startDisabled: document.getElementById('startBtn').disabled,
   }))()`);
   if (recovered.overlayShown || recovered.startDisabled) {
     throw new Error("解除封禁并点击尝试重连后应恢复在线且开始按钮可用: " + JSON.stringify(recovered));
   }
-  log("解除封禁：点击“尝试重连”恢复在线、开始按钮可用 ok");
+  if (!recovered.welcomeShown || recovered.quizShown) {
+    throw new Error("解除封禁并点击尝试重连后应直接回到主界面: " + JSON.stringify(recovered));
+  }
+  log("解除封禁：点击“尝试重连”恢复在线、直接回到主界面、开始按钮可用 ok");
 
   log("ALL_TEACHER_ACTIONS_BROWSER_CHECKS_PASSED");
   ws.close();

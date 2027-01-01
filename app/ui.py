@@ -92,11 +92,12 @@ CLIENT_TABLE_HEADERS = (
     "分数",
     "答对题数",
     "总题数",
+    "剩余次数",
     "开始时间",
     "提交/结束时间",
     "用时",
 )
-CLIENT_TABLE_WIDTHS = (None, 124, 82, 90, 84, 88, 70, 90, 110, 76)
+CLIENT_TABLE_WIDTHS = (None, 124, 82, 90, 84, 88, 70, 78, 90, 110, 76)
 
 STYLE = """
 QMainWindow, QWidget#central, QStackedWidget { background: #f3f6fb; }
@@ -362,6 +363,76 @@ class ReasonDialog(QDialog):
 
     def reason(self) -> str:
         return self.reason_value or self.default_reason
+
+
+class AmountDialog(QDialog):
+    """右键“增加考试次数 / 增加剩余时间”的数量输入窗口（默认 1，可修改）。"""
+
+    def __init__(
+        self,
+        parent: QWidget | None,
+        window_title: str,
+        heading: str,
+        info_text: str,
+        amount_label: str,
+        default_amount: int = 1,
+        suffix: str = "",
+        confirm_text: str = "确定",
+        minimum: int = 1,
+        maximum: int = 999,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("amountDialog")
+        self.setWindowTitle(window_title)
+        self.setModal(True)
+        self.setMinimumWidth(460)
+        self.amount_value = int(default_amount)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 18, 22, 16)
+        layout.setSpacing(8)
+        self.heading_label = QLabel(heading)
+        self.heading_label.setWordWrap(True)
+        self.heading_label.setStyleSheet("font-size: 16px; font-weight: 700; color: #0f1e3d;")
+        layout.addWidget(self.heading_label)
+        layout.addSpacing(4)
+        self.info_label = QLabel(info_text)
+        self.info_label.setWordWrap(True)
+        self.info_label.setStyleSheet("font-size: 14px; color: #1f2d49;")
+        layout.addWidget(self.info_label)
+
+        row = QHBoxLayout()
+        self.amount_label = QLabel(amount_label)
+        row.addWidget(self.amount_label)
+        self.amount_spin = QSpinBox()
+        lo, hi = int(minimum), max(int(minimum), int(maximum))
+        self.amount_spin.setRange(lo, hi)
+        self.amount_spin.setValue(max(lo, min(int(default_amount), hi)))
+        self.amount_spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        self.amount_spin.setMinimumWidth(120)
+        if suffix:
+            self.amount_spin.setSuffix(f" {suffix}")
+        row.addWidget(self.amount_spin)
+        row.addStretch(1)
+        layout.addLayout(row)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        self.cancel_btn = QPushButton("取消")
+        self.confirm_btn = QPushButton(confirm_text, objectName="primaryBtn")
+        self.confirm_btn.setDefault(True)
+        btn_row.addWidget(self.cancel_btn)
+        btn_row.addWidget(self.confirm_btn)
+        layout.addLayout(btn_row)
+        self.cancel_btn.clicked.connect(self.reject)
+        self.confirm_btn.clicked.connect(self._confirm)
+
+    def _confirm(self) -> None:
+        self.amount_value = int(self.amount_spin.value())
+        self.accept()
+
+    def amount(self) -> int:
+        return self.amount_value
 
 
 class MainWindow(QMainWindow):
@@ -934,7 +1005,7 @@ class MainWindow(QMainWindow):
     def _update_ip_hint(self) -> None:
         ip = self.current_ip()
         port = self.bridge.port() if self._listening else self.port_spin.value()
-        self.ip_hint.setText(f"客户端将连接 ws://{ip}:{port}（重新生成 HTML 即可同步新地址与端口）。")
+        self.ip_hint.setText(f"客户端将连接 ws://{ip}:{port}（重新生成 exe 即可同步新地址与端口）。")
 
     def _save_cfg(self) -> None:
         save_config(self._config_path, self.cfg)
@@ -1597,6 +1668,10 @@ class MainWindow(QMainWindow):
         act_disconnect.triggered.connect(lambda _checked=False, cid=cid: self._action_disconnect_client(cid))
         act_submit = menu.addAction("立即交卷")
         act_submit.triggered.connect(lambda _checked=False, cid=cid: self._action_force_submit_client(cid))
+        act_add_attempts = menu.addAction("设置考试次数")
+        act_add_attempts.triggered.connect(lambda _checked=False, cid=cid: self._action_add_attempts(cid))
+        act_add_time = menu.addAction("设置剩余时间")
+        act_add_time.triggered.connect(lambda _checked=False, cid=cid: self._action_add_time(cid))
         act_temp = menu.addAction("解除临时封禁" if temp_banned else "临时封禁该ip")
         if perm_banned:
             act_temp.setEnabled(False)
@@ -1665,13 +1740,125 @@ class MainWindow(QMainWindow):
             self._feedback("操作失败", "找不到该客户端会话。", warning=True)
             return
         if s.connected:
-            self.bridge.send_json(cid, payload)
             if payload.get("type") == "teacher_force_submit":
+                self.bridge.send_json(cid, payload)
                 self._feedback("操作成功", f"已通知{label}立即交卷，正在结算成绩。")
+            elif not s.finished and not s.attempt_counted and s.started_at is None:
+                # 客户端尚未开始考试：不向客户端发送任何提示，只在服务端告知老师
+                self._feedback("操作成功", f"{label} 尚未开始答题，无需交卷。")
             else:
-                self._feedback("操作成功", f"已通知{label}：当前尚未开始答题，无需交卷。")
+                self.bridge.send_json(cid, payload)
+                self._feedback("操作成功", f"已告知{label}：当前无需交卷。")
         else:
             self._feedback("操作成功", f"客户端 {label} 当前离线，无法通知其立即交卷。")
+        self.refresh_table()
+
+    @staticmethod
+    def _attempts_display(remaining: int | None) -> str:
+        return "不限" if remaining is None else f"{remaining} 次"
+
+    def _remaining_time_display(self, s: Any) -> str:
+        if self.service.state.max_exam_minutes <= 0:
+            return "不限"
+        if s.finished:
+            return "已结束"
+        if s.started_at is None or not s.attempt_counted:
+            return "未开始"
+        remaining = self.service.remaining_seconds(s, time.time())
+        if remaining is None:
+            return "不限"
+        return self._fmt_elapsed_ms(int(remaining) * 1000)
+
+    def _ask_amount(
+        self,
+        window_title: str,
+        heading: str,
+        info_text: str,
+        amount_label: str,
+        default_amount: int,
+        suffix: str,
+        confirm_text: str,
+        minimum: int = 1,
+        maximum: int = 999,
+    ) -> int | None:
+        dlg = AmountDialog(
+            self, window_title, heading, info_text, amount_label,
+            default_amount, suffix, confirm_text, minimum, maximum,
+        )
+        if dlg.exec() != QDialog.Accepted:
+            return None
+        return dlg.amount()
+
+    def _action_add_attempts(self, cid: str) -> None:
+        """右键“设置考试次数”：正数增加、负数减少选中客户端本轮剩余可测试次数（默认 +1 次）。"""
+        s = self._resolve_action_session(cid)
+        if s is None:
+            self._feedback("操作失败", "找不到该客户端会话。", warning=True)
+            return
+        cid = s.client_id
+        label = self._session_label(s)
+        before = self.service.remaining_attempts(s.ip)
+        amount = self._ask_amount(
+            "设置考试次数",
+            f"设置{label}的考试次数",
+            f"剩余次数：{self._attempts_display(before)}",
+            "设置次数（正数增加，负数减少）：",
+            1,
+            "次",
+            "确定设置",
+            minimum=-999,
+            maximum=999,
+        )
+        if amount is None:
+            return
+        if not self.service.teacher_add_attempts(cid, amount):
+            self._feedback("操作失败", "找不到该客户端会话。", warning=True)
+            return
+        after = self.service.remaining_attempts(s.ip)
+        self._push_limits_to_clients()
+        if amount == 0:
+            text = f"{label} 的考试次数未修改（设置 0 次）"
+        elif after is None:
+            text = f"已为{label}设置考试次数 {amount:+d} 次（当前不限次数）"
+        else:
+            text = f"已为{label}设置考试次数 {amount:+d} 次，当前剩余次数：{self._attempts_display(after)}"
+        self._feedback("操作成功", text)
+        self.refresh_table()
+
+    def _action_add_time(self, cid: str) -> None:
+        """右键“设置剩余时间”：正数增加、负数减少选中客户端当前作答的剩余分钟数。"""
+        s = self._resolve_action_session(cid)
+        if s is None:
+            self._feedback("操作失败", "找不到该客户端会话。", warning=True)
+            return
+        cid = s.client_id
+        label = self._session_label(s)
+        before_text = self._remaining_time_display(s)
+        minutes = self._ask_amount(
+            "设置剩余时间",
+            f"设置{label}的剩余时间",
+            f"剩余时间：{before_text}",
+            "设置时间（正数增加，负数减少）：",
+            1,
+            "分钟",
+            "确定设置",
+            minimum=-1440,
+            maximum=1440,
+        )
+        if minutes is None:
+            return
+        if not self.service.teacher_add_time(cid, minutes):
+            self._feedback("操作失败", "找不到该客户端会话。", warning=True)
+            return
+        after_text = self._remaining_time_display(s)
+        self._push_limits_to_clients()
+        if minutes == 0:
+            text = f"{label} 的剩余时间未修改（设置 0 分钟）"
+        elif self.service.state.max_exam_minutes <= 0:
+            text = f"已为{label}设置剩余时间 {minutes:+d} 分钟（当前不限考试时间）"
+        else:
+            text = f"已为{label}设置剩余时间 {minutes:+d} 分钟，当前剩余时间：{after_text}"
+        self._feedback("操作成功", text)
         self.refresh_table()
 
     def _action_ban_client(self, cid: str, permanent: bool) -> None:
@@ -1905,14 +2092,15 @@ class MainWindow(QMainWindow):
                 view["score"],
                 str(s.correct) if graded else "—",
                 str(total_q) if total_q else "—",
+                self._remaining_attempts_text(s.ip),
                 self._fmt_clock(s.started_at),
                 self._fmt_clock(s.submitted_at) if graded else "—",
                 self._fmt_elapsed_ms(s.elapsed_ms) if graded else "—",
             ]
             tooltips = {
                 1: s.ip,
-                7: self._fmt_clock_tooltip(s.started_at),
-                8: self._fmt_clock_tooltip(s.submitted_at) if graded else "",
+                8: self._fmt_clock_tooltip(s.started_at),
+                9: self._fmt_clock_tooltip(s.submitted_at) if graded else "",
             }
             for col, text in enumerate(values):
                 item = QTableWidgetItem(text)
@@ -1924,6 +2112,11 @@ class MainWindow(QMainWindow):
                 if tip:
                     item.setToolTip(tip)
                 self.table.setItem(row, col, item)
+
+    def _remaining_attempts_text(self, ip: str) -> str:
+        """客户端列表“剩余次数”列：显示该 IP 本轮剩余可测试次数；不限次数显示“不限”。"""
+        remaining = self.service.remaining_attempts(ip)
+        return "不限" if remaining is None else str(remaining)
 
     @staticmethod
     def _fmt_clock(ts: float | None) -> str:

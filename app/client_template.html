@@ -1074,6 +1074,8 @@
     if (action === "temp_ban" || action === "ban_forever") {
       state.serverBanned = true;
       state.serverDisconnected = false;
+      // 封禁即结束当前测试：先清回主界面，解除封禁后重连直接停在主界面
+      resetToWelcome("");
       setConn("offline", msg.title || (action === "temp_ban" ? "你已被暂时限制连接" : "你已被限制连接"));
       showServerNoticeOverlay(msg.title || (action === "temp_ban" ? "你已被暂时限制连接" : "你已被限制连接"), msg.detail || "", action);
       return;
@@ -1566,6 +1568,7 @@
     stopTimer();
     state.startedAt = Date.now();
     state.elapsedMs = 0;
+    state.deadlineAt = null;
     els.timerText.textContent = "00:00";
     state.timerId = window.setInterval(tickTimer, 250);
     els.startBtn.disabled = true;

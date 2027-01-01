@@ -311,16 +311,16 @@ class UiFeatureTests(unittest.TestCase):
         win = self.win
         expected_headers = [
             "姓名", "客户端 IP", "测试进度", "状态", "分数",
-            "答对题数", "总题数", "开始时间", "提交/结束时间", "用时",
+            "答对题数", "总题数", "剩余次数", "开始时间", "提交/结束时间", "用时",
         ]
         self.assertEqual(list(CLIENT_TABLE_HEADERS), expected_headers)
-        self.assertEqual(win.table.columnCount(), 10)
+        self.assertEqual(win.table.columnCount(), 11)
         headers = [win.table.horizontalHeaderItem(c).text() for c in range(win.table.columnCount())]
         self.assertEqual(headers, expected_headers)
         # 姓名列自适应填满，其余列给足宽度并保留手动拖动调整
         hh = win.table.horizontalHeader()
         self.assertEqual(hh.sectionResizeMode(0), QHeaderView.Stretch)
-        for col in range(1, 10):
+        for col in range(1, 11):
             self.assertEqual(hh.sectionResizeMode(col), QHeaderView.Interactive, col)
             self.assertEqual(win.table.columnWidth(col), CLIENT_TABLE_WIDTHS[col], col)
             self.assertGreaterEqual(win.table.columnWidth(col), 64, col)
@@ -335,6 +335,7 @@ class UiFeatureTests(unittest.TestCase):
 
         svc = win.service
         total = len(win._questions)
+        svc.set_limits(max_attempts_per_ip=2)
         svc.start_exam(win._questions, 5)
         svc.client_connected("c1", "10.0.0.5")
         svc.handle("c1", "10.0.0.5", hello_payload())
@@ -342,14 +343,14 @@ class UiFeatureTests(unittest.TestCase):
         svc.handle("c1", "10.0.0.5", {"type": "get_question", "index": 1})
         win.refresh_table()
         s = svc.sessions["c1"]
-        row = [win.table.item(0, c).text() for c in range(10)]
+        row = [win.table.item(0, c).text() for c in range(11)]
         self.assertEqual(row[:2], ["张三", "10.0.0.5"])
         self.assertEqual(row[3], "答题中")
-        # 答题中：答对题数/提交结束时间/用时暂无数据；总题数已知，开始时间已记录
-        self.assertEqual((row[5], row[6], row[8], row[9]), ("—", str(total), "—", "—"))
-        self.assertEqual(row[7], datetime.fromtimestamp(s.started_at).strftime("%H:%M:%S"))
+        # 答题中：答对题数/提交结束时间/用时暂无数据；总题数已知、剩余次数 2-1=1，开始时间已记录
+        self.assertEqual((row[5], row[6], row[7], row[9], row[10]), ("—", str(total), "1", "—", "—"))
+        self.assertEqual(row[8], datetime.fromtimestamp(s.started_at).strftime("%H:%M:%S"))
         self.assertEqual(
-            win.table.item(0, 7).toolTip(),
+            win.table.item(0, 8).toolTip(),
             datetime.fromtimestamp(s.started_at).strftime("%Y-%m-%d %H:%M:%S"),
         )
 
@@ -358,15 +359,16 @@ class UiFeatureTests(unittest.TestCase):
         res = svc.handle("c1", "10.0.0.5", {"type": "submit", "answers": answers})[0][1]
         self.assertEqual(res["type"], "result")
         win.refresh_table()
-        row = [win.table.item(0, c).text() for c in range(10)]
+        row = [win.table.item(0, c).text() for c in range(11)]
         self.assertEqual(row[3], "已结束")
         self.assertEqual(row[4], f"分数：{total * 5}")
         self.assertEqual((row[5], row[6]), (str(total), str(total)))
-        self.assertEqual(row[7], datetime.fromtimestamp(s.started_at).strftime("%H:%M:%S"))
-        self.assertEqual(row[8], datetime.fromtimestamp(s.submitted_at).strftime("%H:%M:%S"))
-        self.assertRegex(row[9], r"^\d{2}:\d{2}$")
+        self.assertEqual(row[7], "1")   # 本轮上限 2 次，已开始 1 次 → 剩余 1 次
+        self.assertEqual(row[8], datetime.fromtimestamp(s.started_at).strftime("%H:%M:%S"))
+        self.assertEqual(row[9], datetime.fromtimestamp(s.submitted_at).strftime("%H:%M:%S"))
+        self.assertRegex(row[10], r"^\d{2}:\d{2}$")
         self.assertEqual(
-            win.table.item(0, 8).toolTip(),
+            win.table.item(0, 9).toolTip(),
             datetime.fromtimestamp(s.submitted_at).strftime("%Y-%m-%d %H:%M:%S"),
         )
 
@@ -443,12 +445,12 @@ class UiFeatureTests(unittest.TestCase):
         res = svc.handle("c1", "10.0.0.5", {"type": "submit", "force": True, "answers": answers, "elapsed_ms": 5000})[0][1]
         self.assertEqual(res["type"], "result")
         win.refresh_table()
-        row = [win.table.item(0, c).text() for c in range(10)]
+        row = [win.table.item(0, c).text() for c in range(11)]
         self.assertEqual(row[3], "已结束")
         self.assertEqual(row[4], "分数：10")
         self.assertEqual((row[5], row[6]), ("2", str(len(qs))))
-        self.assertEqual(row[9], "00:05")
-        self.assertNotEqual(row[8], "—")
+        self.assertEqual(row[10], "00:05")
+        self.assertNotEqual(row[9], "—")
         rec = win._grade_records()[0]
         self.assertEqual((rec.name, rec.status, rec.score, rec.correct, rec.elapsed_ms), ("张三", "已结束", 10, 2, 5000))
 
@@ -1004,7 +1006,10 @@ class UiFeatureTests(unittest.TestCase):
         self.assertEqual(win.table.contextMenuPolicy(), Qt.CustomContextMenu)
         menu = win._build_client_context_menu("c1")
         labels = [a.text() for a in menu.actions() if not a.isSeparator()]
-        self.assertEqual(labels, ["断开连接", "立即交卷", "临时封禁该ip", "封禁该ip", "发送消息"])
+        self.assertEqual(labels, [
+            "断开连接", "立即交卷", "设置考试次数", "设置剩余时间",
+            "临时封禁该ip", "封禁该ip", "发送消息",
+        ])
         self.assertEqual([a.text() for a in menu.actions() if a.isSeparator()], [""])
 
         ask_calls: list = []
@@ -1035,7 +1040,7 @@ class UiFeatureTests(unittest.TestCase):
                 self.assertEqual(sent[-1], ("c1", {
                     "type": "server_notice", "action": "disconnect",
                     "title": "老师已断开连接", "reason": "老师自定义原因",
-                    "detail": "老师自定义原因\n你可以点击“重新连接”重新开始测试，或联系老师。",
+                    "detail": "原因：老师自定义原因\n你可以点击“重新连接”重新开始测试，或联系老师。",
                 }))
                 self.assertEqual(closed[-1], ("c1", 1008, "server_disconnect"))
                 self.assertIn("已断开与张三(10.0.0.5)的连接", infos[-1][1])
@@ -1058,7 +1063,7 @@ class UiFeatureTests(unittest.TestCase):
                 self.assertEqual(res["type"], "result")
                 self.assertEqual(res["teacher_title"], "老师已要求立即交卷")
                 self.assertEqual(res["teacher_detail"], (
-                    "老师自定义原因\n你的答卷已提交，本次成绩 5 分。请联系老师了解后续安排。"
+                    "原因：老师自定义原因\n你的答卷已提交，本次成绩 5 分。请联系老师了解后续安排。"
                 ))
                 self.assertTrue(svc.sessions["c2"].finished)
                 self.assertEqual(svc.remaining_attempts("10.0.0.6"), 0)
@@ -1071,6 +1076,7 @@ class UiFeatureTests(unittest.TestCase):
                 self.assertEqual(sent[-1][1]["action"], "temp_ban")
                 self.assertEqual(sent[-1][1]["reason"], "老师自定义原因")
                 self.assertEqual(sent[-1][1]["title"], "你已被暂时限制连接")
+                self.assertEqual(sent[-1][1]["detail"], "原因：老师自定义原因\n本轮考试结束前无法进入答题。如果老师已经解除限制，可以点击“尝试重连”。")
                 self.assertEqual(closed[-1], ("c3", 1008, "temp_ban"))
                 self.assertEqual(svc.ip_temp_bans["10.0.0.7"], "老师自定义原因")
                 self.assertIn("本轮考试结束或开始新一轮后会自动解除", infos[-1][1])
@@ -1088,6 +1094,7 @@ class UiFeatureTests(unittest.TestCase):
                 ))
                 self.assertEqual(sent[-1][1]["action"], "ban_forever")
                 self.assertEqual(sent[-1][1]["title"], "你已被限制连接")
+                self.assertEqual(sent[-1][1]["detail"], "原因：老师自定义原因\n请联系老师。如果老师已经解除限制，可以点击“尝试重连”。")
                 self.assertEqual(closed[-1], ("c4", 1008, "ban_forever"))
                 self.assertEqual(svc.ip_permanent_bans["10.0.0.8"], "老师自定义原因")
                 self.assertIn("重启服务端后会自动解除", infos[-1][1])
@@ -1185,6 +1192,41 @@ class UiFeatureTests(unittest.TestCase):
                 self.assertEqual(warnings, [])
         finally:
             win.bridge.send_json, win.bridge.close_client = orig_send, orig_close
+
+    def test_force_submit_on_waiting_client_only_notifies_teacher(self):
+        """对尚未开始答题的在线客户端点击“立即交卷”：不向客户端发送任何提示，只在服务端弹窗告知老师。"""
+        win = self.win
+        svc = win.service
+        svc.start_exam(win._questions, 5)
+        ip = "10.0.0.9"
+        svc.client_connected("c1", ip)
+        hp = hello_payload()
+        hp["name"] = "等待考生"
+        self.assertEqual(svc.handle("c1", ip, hp)[0][1]["type"], "handshake")
+        sent: list = []
+        infos: list = []
+        warnings: list = []
+        orig_send = win.bridge.send_json
+        win.bridge.send_json = lambda cid, payload: sent.append((cid, payload)) or True
+        win._ask_reason = lambda *a, **k: (True, "测试交卷")
+        try:
+            with mock.patch("app.ui.QMessageBox.information",
+                            side_effect=lambda parent, title, text: infos.append((title, text))), \
+                 mock.patch("app.ui.QMessageBox.warning",
+                            side_effect=lambda parent, title, text: warnings.append((title, text))):
+                win._action_force_submit_client("c1")
+            self.assertEqual(sent, [])   # 未开始答题：不向客户端发送任何消息/提示层
+            self.assertEqual(warnings, [])
+            self.assertEqual(len(infos), 1)
+            self.assertIn("等待考生", infos[0][1])
+            self.assertIn("尚未开始答题", infos[0][1])
+            self.assertIn("无需交卷", infos[0][1])
+            self.assertEqual(win.statusBar().currentMessage(), infos[0][1])
+            # 原“立即交卷”服务端状态仍保留：该 IP 本轮不能再开始新测试
+            self.assertEqual(svc.remaining_attempts(ip), 0)
+            self.assertIn(ip, svc.ip_retest_cleared)
+        finally:
+            win.bridge.send_json = orig_send
 
 
 class ThemeAndFontTests(unittest.TestCase):
@@ -1391,6 +1433,152 @@ class ThemeAndFontTests(unittest.TestCase):
             win._on_message("c1", "10.0.0.5", {"type": "screenshot_attempt", "method": "Win+Shift+S"})
             self.assertEqual((s.screenshot_attempts, s.last_screenshot_method), (1, "PrintScreen"))
             self.assertIn("已关闭客户端防截屏", win.statusBar().currentMessage())
+        finally:
+            win.bridge.send_json = orig_send
+
+    def test_add_attempts_and_time_dialogs_and_actions(self):
+        from app.ui import AmountDialog
+        win = self._new_window()
+        svc = win.service
+        svc.set_limits(max_attempts_per_ip=1, max_exam_minutes=1)
+        svc.start_exam(win._questions, 5)
+        ip = "10.0.0.5"
+        svc.client_connected("c1", ip)
+        hp = hello_payload()
+        hp["name"] = "张三"
+        self.assertEqual(svc.handle("c1", ip, hp)[0][1]["type"], "handshake")
+        svc.handle("c1", ip, {"type": "set_name", "name": "张三", "new_attempt": True})
+        svc.handle("c1", ip, {"type": "get_question", "index": 1})
+        s = svc.sessions["c1"]
+        self.assertEqual(svc.remaining_attempts(ip), 0)
+
+        # 弹窗外观/默认值：次数默认 1 次，时间默认 1 分钟
+        dlg = AmountDialog(
+            win, "设置考试次数", "设置张三(10.0.0.5)的考试次数", "剩余次数：0 次",
+            "设置次数（正数增加，负数减少）：", 1, "次", "确定设置", minimum=-999, maximum=999,
+        )
+        self.assertEqual(dlg.windowTitle(), "设置考试次数")
+        self.assertEqual(dlg.heading_label.text(), "设置张三(10.0.0.5)的考试次数")
+        self.assertEqual(dlg.info_label.text(), "剩余次数：0 次")
+        self.assertEqual(dlg.amount_label.text(), "设置次数（正数增加，负数减少）：")
+        self.assertEqual((dlg.amount_spin.value(), dlg.amount_spin.suffix()), (1, " 次"))
+        self.assertEqual((dlg.amount_spin.minimum(), dlg.amount_spin.maximum()), (-999, 999))
+        dlg.amount_spin.setValue(3)
+        dlg.confirm_btn.click()
+        self.assertEqual(dlg.amount(), 3)
+        dlg2 = AmountDialog(
+            win, "设置剩余时间", "设置张三(10.0.0.5)的剩余时间", "剩余时间：01:00",
+            "设置时间（正数增加，负数减少）：", 1, "分钟", "确定设置", minimum=-1440, maximum=1440,
+        )
+        self.assertEqual(dlg2.windowTitle(), "设置剩余时间")
+        self.assertEqual(dlg2.heading_label.text(), "设置张三(10.0.0.5)的剩余时间")
+        self.assertEqual(dlg2.info_label.text(), "剩余时间：01:00")
+        self.assertEqual(dlg2.amount_label.text(), "设置时间（正数增加，负数减少）：")
+        self.assertEqual((dlg2.amount_spin.value(), dlg2.amount_spin.suffix()), (1, " 分钟"))
+        self.assertEqual((dlg2.amount_spin.minimum(), dlg2.amount_spin.maximum()), (-1440, 1440))
+        dlg2.amount_spin.setValue(-2)
+        dlg2.confirm_btn.click()
+        self.assertEqual(dlg2.amount(), -2)
+
+        menu = {a.text(): a for a in win._build_client_context_menu("c1").actions() if not a.isSeparator()}
+        self.assertIn("设置考试次数", menu)
+        self.assertIn("设置剩余时间", menu)
+
+        sent: list = []
+        infos: list = []
+        warnings: list = []
+        calls: list = []
+        orig_send = win.bridge.send_json
+        win.bridge.send_json = lambda cid, payload: sent.append((cid, payload)) or True
+        try:
+            win._ask_amount = lambda *args, **kwargs: (calls.append((args, kwargs)) or 2)
+            with mock.patch("app.ui.QMessageBox.information",
+                            side_effect=lambda parent, title, text: infos.append((title, text))), \
+                 mock.patch("app.ui.QMessageBox.warning",
+                            side_effect=lambda parent, title, text: warnings.append((title, text))):
+                win._action_add_attempts("c1")
+                ask_args, ask_kwargs = calls[-1]
+                self.assertEqual(ask_args, (
+                    "设置考试次数", "设置张三(10.0.0.5)的考试次数", "剩余次数：0 次",
+                    "设置次数（正数增加，负数减少）：", 1, "次", "确定设置",
+                ))
+                self.assertEqual(ask_kwargs, {"minimum": -999, "maximum": 999})
+                self.assertEqual(svc.remaining_attempts(ip), 2)
+                self.assertIn("已为张三(10.0.0.5)设置考试次数 +2 次", infos[-1][1])
+                self.assertIn("当前剩余次数：2 次", infos[-1][1])
+                self.assertTrue(any(
+                    cid == "c1" and msg.get("type") == "limits" and msg.get("remaining_attempts") == 2
+                    for cid, msg in sent
+                ))
+                win.refresh_table()
+                row = [win.table.item(0, c).text() for c in range(11)]
+                self.assertEqual(row[7], "2")
+
+                # 设置负数次数：减少剩余次数（-1 次），并立即推送新的剩余次数
+                sent.clear()
+                win._ask_amount = lambda *args, **kwargs: (calls.append((args, kwargs)) or -1)
+                win._action_add_attempts("c1")
+                self.assertEqual(calls[-1][0][4], 1)
+                self.assertEqual(calls[-1][1], {"minimum": -999, "maximum": 999})
+                self.assertEqual(svc.remaining_attempts(ip), 1)
+                self.assertIn("已为张三(10.0.0.5)设置考试次数 -1 次", infos[-1][1])
+                self.assertIn("当前剩余次数：1 次", infos[-1][1])
+                self.assertTrue(any(
+                    cid == "c1" and msg.get("type") == "limits" and msg.get("remaining_attempts") == 1
+                    for cid, msg in sent
+                ))
+                win.refresh_table()
+                row = [win.table.item(0, c).text() for c in range(11)]
+                self.assertEqual(row[7], "1")
+
+                before_rem = svc.remaining_seconds(s, time.time())
+                sent.clear()
+                win._ask_amount = lambda *args, **kwargs: (calls.append((args, kwargs)) or 2)
+                win._action_add_time("c1")
+                ask_args, ask_kwargs = calls[-1]
+                self.assertEqual(ask_args[0], "设置剩余时间")
+                self.assertEqual(ask_args[1], "设置张三(10.0.0.5)的剩余时间")
+                self.assertTrue(ask_args[2].startswith("剩余时间："))
+                self.assertEqual(ask_args[3:], ("设置时间（正数增加，负数减少）：", 1, "分钟", "确定设置"))
+                self.assertEqual(ask_kwargs, {"minimum": -1440, "maximum": 1440})
+                self.assertGreater(s.extra_time_seconds, 0)
+                after_rem = svc.remaining_seconds(s, time.time())
+                self.assertGreaterEqual(after_rem, (before_rem or 0) + 119)
+                self.assertIn("已为张三(10.0.0.5)设置剩余时间 +2 分钟", infos[-1][1])
+                self.assertIn("当前剩余时间：", infos[-1][1])
+                self.assertTrue(any(
+                    cid == "c1" and msg.get("type") == "limits"
+                    and isinstance(msg.get("remaining_seconds"), int)
+                    and msg["remaining_seconds"] >= (before_rem or 0) + 119
+                    for cid, msg in sent
+                ))
+                self.assertEqual(warnings, [])
+
+                # 设置负数时间：减少剩余时间（-1 分钟），并立即推送新的倒计时
+                before_neg = svc.remaining_seconds(s, time.time())
+                sent.clear()
+                win._ask_amount = lambda *args, **kwargs: (calls.append((args, kwargs)) or -1)
+                win._action_add_time("c1")
+                self.assertEqual(calls[-1][0][4], 1)
+                self.assertEqual(calls[-1][1], {"minimum": -1440, "maximum": 1440})
+                after_neg = svc.remaining_seconds(s, time.time())
+                self.assertLessEqual(after_neg, (before_neg or 0) - 58)
+                self.assertIn("已为张三(10.0.0.5)设置剩余时间 -1 分钟", infos[-1][1])
+                self.assertTrue(any(
+                    cid == "c1" and msg.get("type") == "limits"
+                    and isinstance(msg.get("remaining_seconds"), int)
+                    and msg["remaining_seconds"] <= (before_neg or 0) - 58
+                    for cid, msg in sent
+                ))
+                self.assertEqual(warnings, [])
+                extra_after_neg = s.extra_time_seconds
+
+                # 取消输入：不修改次数/时间
+                win._ask_amount = lambda *args, **kwargs: None
+                win._action_add_attempts("c1")
+                win._action_add_time("c1")
+                self.assertEqual(svc.remaining_attempts(ip), 1)
+                self.assertEqual(s.extra_time_seconds, extra_after_neg)
         finally:
             win.bridge.send_json = orig_send
 

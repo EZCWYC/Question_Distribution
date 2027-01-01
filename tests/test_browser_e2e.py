@@ -602,10 +602,12 @@ class BrowserE2ETests(unittest.TestCase):
         def h_after_reconnect() -> None:
             cid = displayed_cid()
             row_idx = win._row_ids.index(cid)
-            view = [win.table.item(row_idx, c).text() for c in range(10)]
+            view = [win.table.item(row_idx, c).text() for c in range(11)]
             snapshot["row_after_reconnect"] = (view[0], view[3])
             session = svc.sessions.get(cid)
             snapshot["row_cid_connected"] = bool(session and session.connected)
+            snapshot["attempts_after_restart"] = svc.ip_attempts.get("127.0.0.1", 0)
+            snapshot["remaining_after_restart"] = svc.remaining_attempts("127.0.0.1")
             # 用列表行拿到的 id 发送消息：应发给重连后的在线会话，不应提示离线
             win._ask_message = lambda label: (True, "重连成功")
             win._action_send_message(cid)
@@ -614,15 +616,13 @@ class BrowserE2ETests(unittest.TestCase):
         def h_temp_ban() -> None:
             cid = displayed_cid()
             row_idx = win._row_ids.index(cid)
-            view = [win.table.item(row_idx, c).text() for c in range(10)]
+            view = [win.table.item(row_idx, c).text() for c in range(11)]
             snapshot["row_before_temp_ban"] = (view[0], view[3], view[4])
             snapshot["resolved_cid_before_ban"] = win._resolve_action_cid(cid)
             resolved = snapshot["resolved_cid_before_ban"]
             snapshot["resolved_cid_connected"] = bool(resolved and svc.sessions[resolved].connected)
             snapshot["temp_row_cid"] = cid
             snapshot["temp_cid"] = cid
-            snapshot["attempts_after_restart"] = svc.ip_attempts.get("127.0.0.1", 0)
-            snapshot["remaining_after_restart"] = svc.remaining_attempts("127.0.0.1")
             snapshot["remaining_before_temp_ban"] = svc.remaining_attempts("127.0.0.1")
             win._action_ban_client(cid, False)
 
@@ -692,13 +692,14 @@ class BrowserE2ETests(unittest.TestCase):
         self.assertEqual(snapshot.get("row_after_reconnect"), ("张三", "等待开始"))
         self.assertTrue(snapshot.get("row_cid_connected"))
         self.assertEqual(snapshot.get("after_reconnect_feedback"), "消息发送成功")
-        self.assertEqual(snapshot.get("row_before_temp_ban"), ("张三", "等待开始", "—"))
+        self.assertEqual(snapshot.get("row_before_temp_ban"), ("张三", "答题中", "—"))
         self.assertEqual(snapshot.get("resolved_cid_before_ban"), snapshot.get("temp_row_cid"))
         self.assertTrue(snapshot.get("resolved_cid_connected"))
         self.assertEqual(warnings, [])
         self.assertEqual(snapshot.get("attempts_after_restart"), 1)
         self.assertEqual(snapshot.get("remaining_after_restart"), 4)
-        self.assertEqual(snapshot.get("remaining_before_temp_ban"), 4)
+        # 临时封禁前已重新点击开始答题（开启第 2 次测试：已用 2、剩余 3），随后在答题中被临时封禁
+        self.assertEqual(snapshot.get("remaining_before_temp_ban"), 3)
         # 临时封禁在新一轮开始后已解除；永久封禁在测试末尾已被老师解除
         self.assertEqual(svc.ip_temp_bans, {})
         self.assertEqual(svc.ip_permanent_bans, {})
@@ -778,13 +779,13 @@ class BrowserE2ETests(unittest.TestCase):
         self.assertEqual(sorted(s.answers), sorted([q["id"] for q in self.win._questions[:3]]))
         self.assertEqual(self.win.service.ip_last_scores.get("127.0.0.1"), 15)
         self.win.refresh_table()
-        row = [self.win.table.item(0, c).text() for c in range(10)]
+        row = [self.win.table.item(0, c).text() for c in range(11)]
         self.assertEqual(row[0], "张三")
         self.assertEqual(row[3], "已结束")
         self.assertEqual(row[4], "分数：15")
         self.assertEqual((row[5], row[6]), ("3", "5"))
-        self.assertNotEqual(row[8], "—")
-        self.assertRegex(row[9], r"^\d{2}:\d{2}$")
+        self.assertNotEqual(row[9], "—")
+        self.assertRegex(row[10], r"^\d{2}:\d{2}$")
         rec = self.win._grade_records()[0]
         self.assertEqual((rec.status, rec.score, rec.correct, rec.total), ("已结束", 15, 3, 5))
 
