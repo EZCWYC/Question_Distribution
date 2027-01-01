@@ -8,11 +8,16 @@ rem 依赖：pip install -r requirements.txt（PySide6、openpyxl；打包还需
 set "PY=C:\Users\Admin\AppData\Local\Python\pythoncore-3.14-64\python.exe"
 if not exist "%PY%" set "PY=python"
 
+rem Build/update the small desktop client stub first, then embed it into the server exe.
+call build_client.bat
+if errorlevel 1 exit /b 1
+
 if exist "build" rmdir /s /q "build"
 if exist "dist\QuestionDistributionServer.exe" del /f /q "dist\QuestionDistributionServer.exe"
 
 "%PY%" -m PyInstaller --noconfirm --clean --onefile --windowed --name QuestionDistributionServer ^
   --add-data "app\client_template.html;app" ^
+  --add-data "native_client\bin\QuestionDistributionClient.exe;stub" ^
   --add-data "questions;questions" ^
   --collect-data openpyxl --collect-submodules et_xmlfile ^
   --hidden-import openpyxl --hidden-import et_xmlfile --hidden-import xml.etree.ElementTree ^

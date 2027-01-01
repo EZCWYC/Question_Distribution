@@ -165,6 +165,9 @@ const RECORDER = `(() => {
       examDetail: document.getElementById('examDetail').textContent,
       examRetestHintText: document.getElementById('examRetestHint').textContent,
       examRetestHintDisplay: getComputedStyle(document.getElementById('examRetestHint')).display,
+      examReconnectDisplay: getComputedStyle(document.getElementById('examReconnectBtn')).display,
+      examReconnectText: document.getElementById('examReconnectBtn').textContent,
+      examAckDisplay: getComputedStyle(document.getElementById('examAckBtn')).display,
       overlayText: overlay.textContent,
       connText: document.getElementById('connText').textContent,
       connClass: document.getElementById('connStatus').className,
@@ -217,11 +220,41 @@ const RECORDER = `(() => {
   if (phase1.connText !== TAMPER_MESSAGE) throw new Error("连接状态应显示篡改提示: " + phase1.connText);
   if (/online/.test(phase1.connClass)) throw new Error("被拒后连接状态不应为 online: " + phase1.connClass);
   if (!phase1.startDisabled || !phase1.nextDisabled) throw new Error("被拒后作答按钮应全部禁用: " + JSON.stringify(phase1));
-  if (!phase1.overlayText.includes("请重新向老师获取原始的客户端 HTML 文件")) throw new Error("提示层缺少重新获取原始文件的说明");
+  if (!phase1.overlayText.includes("请重新向老师获取原始的客户端程序") || !phase1.overlayText.includes("重新连接")) {
+    throw new Error("提示层缺少重新获取原始客户端程序/重新连接的说明");
+  }
   if (phase1.examRetestHintText !== "" || phase1.examRetestHintDisplay !== "none") {
     throw new Error("篡改提示层不应显示剩余测试次数/重新测试提示: " + JSON.stringify(phase1));
   }
-  log("客户端弹出篡改提示并禁用作答入口  ok");
+  if (phase1.examReconnectDisplay === "none" || phase1.examReconnectText !== "重新连接") {
+    throw new Error("篡改提示层应显示“重新连接”按钮: " + JSON.stringify(phase1));
+  }
+  if (phase1.examAckDisplay !== "none") {
+    throw new Error("篡改提示层应只保留“重新连接”按钮，不应显示旧的返回按钮: " + JSON.stringify(phase1));
+  }
+  log("客户端弹出篡改提示、禁用作答入口，提供“重新连接”按钮  ok");
+
+  // 点击“重新连接”手动重试：仍篡改时重新被拒（本轮开启篡改禁连后会升级为“此ip因篡改客户端被封禁”+“尝试重连”）
+  const eventsBeforeRetry = phase1.wsCreated;
+  await cdp.eval("document.getElementById('examReconnectBtn').click()");
+  await sleep(1200);
+  const retryState = await cdp.eval(`(() => ({
+    wsCreated: (window.__events || []).filter(e => e.what === 'ws-created').length,
+    overlayShown: document.getElementById('examOverlay').classList.contains('show'),
+    title: document.getElementById('examTitle').textContent,
+    reconnectDisplay: getComputedStyle(document.getElementById('examReconnectBtn')).display,
+    reconnectText: document.getElementById('examReconnectBtn').textContent,
+  }))()`);
+  if (retryState.wsCreated <= eventsBeforeRetry) {
+    throw new Error("点击“重新连接”后没有发起新的连接尝试: " + JSON.stringify(retryState));
+  }
+  if (!retryState.overlayShown || retryState.title !== BANNED_MESSAGE) {
+    throw new Error("重新连接仍被拒时应再次显示封禁提示（篡改单轮禁连）: " + JSON.stringify(retryState));
+  }
+  if (retryState.reconnectDisplay === "none" || retryState.reconnectText !== "尝试重连") {
+    throw new Error("重新连接仍被拒后应继续提供“尝试重连”按钮: " + JSON.stringify(retryState));
+  }
+  log("篡改提示的“重新连接”按钮：手动重试后仍被拒，正确显示封禁提示与“尝试重连” ok");
 
   // ---------- 阶段 1b：该 IP 本轮已被封禁，重新连接直接显示封禁提示 ----------
   await cdp.send("Page.navigate", { url: tamperedUrl });

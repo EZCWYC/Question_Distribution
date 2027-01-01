@@ -287,23 +287,13 @@
   }
   .explain-box .back:hover { background: #e3ecfa; }
 
-  /* 客户端防截屏：开启后禁用文本选中，并在窗口失焦/检测到截屏快捷键时用全屏遮罩隐藏内容 */
+  /* 客户端防截屏：开启后禁用文本选中（不显示遮罩，不打断作答界面） */
   body.anti-screenshot, body.anti-screenshot * {
     -webkit-user-select: none !important; user-select: none !important;
     -webkit-touch-callout: none !important;
   }
-  .screen-shield {
-    position: fixed; inset: 0; z-index: 2147483647; display: none;
-    align-items: center; justify-content: center; padding: 24px; text-align: center;
-    background: #0b1730; color: #e8f0ff;
-  }
-  .screen-shield.show { display: flex; }
-  .screen-shield-box { max-width: 460px; }
-  .screen-shield-title { font-size: 22px; font-weight: 800; margin-bottom: 10px; }
-  .screen-shield-detail { font-size: 14px; line-height: 1.7; color: #b9c8e6; }
   @media print {
     body.anti-screenshot .shell, body.anti-screenshot .overlay { display: none !important; }
-    body.anti-screenshot .screen-shield { display: flex !important; position: static; min-height: 100vh; }
   }
 
   @media (max-width: 560px) {
@@ -402,9 +392,10 @@
 <div class="overlay" id="examOverlay" role="alertdialog" aria-modal="true" aria-labelledby="examTitle">
   <div class="result">
     <div class="trophy" aria-hidden="true" style="background: linear-gradient(135deg, #fee2e2, #fecaca); box-shadow: 0 10px 26px rgba(220, 38, 38, .22);">!</div>
-    <div class="forced-title" id="examTitle">考试已停止</div>
-    <div class="forced-detail" id="examDetail">本轮考试已停止，请等待老师重新开始。</div>
-    <button class="retest" id="examRetestBtn" type="button">重新测试</button>
+  <div class="forced-title" id="examTitle">考试已停止</div>
+  <div class="forced-detail" id="examDetail">本轮考试已停止，请等待老师重新开始。</div>
+  <button class="retest" id="examReconnectBtn" type="button" style="display: none;">重新连接</button>
+  <button class="retest" id="examRetestBtn" type="button">重新测试</button>
     <div class="retest-hint" id="examRetestHint"></div>
     <button class="explain-btn hide" id="examExplainBtn" type="button">查看解析</button>
     <div class="explain-hint" id="examExplainHint"></div>
@@ -430,13 +421,6 @@
     <div class="explain-sub" id="explainSub">以下是本轮的题目、你的作答、正确答案与解析。</div>
     <div class="explain-list" id="explainList"></div>
     <button class="back" id="explainCloseBtn" type="button">关闭</button>
-  </div>
-</div>
-<!-- 防截屏保护遮罩：开启后窗口失焦/检测到截屏操作时盖住全部考试内容 -->
-<div class="screen-shield" id="screenShield" aria-hidden="true">
-  <div class="screen-shield-box">
-    <div class="screen-shield-title">防截屏保护中</div>
-    <div class="screen-shield-detail">请保持考试窗口在前台；切回考试窗口后内容会自动恢复显示。</div>
   </div>
 </div>
 <script>(function () {
@@ -593,6 +577,7 @@
     examTitle: document.getElementById("examTitle"),
     examDetail: document.getElementById("examDetail"),
     examAckBtn: document.getElementById("examAckBtn"),
+    examReconnectBtn: document.getElementById("examReconnectBtn"),
     examRetestBtn: document.getElementById("examRetestBtn"),
     examRetestHint: document.getElementById("examRetestHint"),
     explainBtn: document.getElementById("explainBtn"),
@@ -604,7 +589,6 @@
     serverNoticeDetail: document.getElementById("serverNoticeDetail"),
     serverReconnectBtn: document.getElementById("serverReconnectBtn"),
     serverNoticeCloseBtn: document.getElementById("serverNoticeCloseBtn"),
-    screenShield: document.getElementById("screenShield"),
     welcomeExplainBtn: document.getElementById("welcomeExplainBtn"),
     welcomeExplainHint: document.getElementById("welcomeExplainHint"),
     explainOverlay: document.getElementById("explainOverlay"),
@@ -658,9 +642,7 @@
     serverNoticeTitle: "",
     serverNoticeDetail: "",
     serverNoticeAction: "",
-    preventScreenshot: false,  // 服务端控制：是否开启客户端防截屏
-    screenShielded: false,     // 当前是否显示防截屏遮罩
-    screenShieldTimer: null    // 快捷键触发遮罩后的恢复定时器
+    preventScreenshot: false   // 服务端控制：是否开启客户端防截屏
   };
 
   // ---------- 小工具 ----------
@@ -986,7 +968,7 @@
   var DUPLICATE_TITLE = "检测到重复连接";
   var DUPLICATE_DETAIL = "同一 IP 已有客户端正在测试，无法同时打开第二个客户端。请关闭本页面，继续使用原来的客户端。";
 
-  // 服务端判定客户端被篡改：显示不可关闭的提示层，禁用所有作答入口，不再重连
+  // 服务端判定客户端被篡改：显示提示层并禁用作答入口；不自动重连，但提供“重新连接”按钮可手动重试
   function showTamperOverlay() {
     stopTimer();
     state.waiting = false;
@@ -995,8 +977,11 @@
     els.nextBtn.disabled = true;
     els.retestBtn.disabled = true;
     els.examRetestBtn.disabled = true;
+    els.examReconnectBtn.textContent = "重新连接";
+    els.examReconnectBtn.style.display = "";
+    els.examAckBtn.style.display = "none";
     els.examTitle.textContent = TAMPER_MESSAGE;
-    els.examDetail.textContent = "客户端文件与服务端校验的原始内容不一致，无法参加考试。请重新向老师获取原始的客户端 HTML 文件，不要修改其中的任何内容。";
+    els.examDetail.textContent = "客户端程序与服务端校验的原始内容不一致，无法参加考试。请重新向老师获取原始的客户端程序，不要修改其中的任何内容；如果老师已经调整校验设置，也可以点击“重新连接”重试。";
     els.examRetestBtn.classList.add("hide");
     // 篡改提示层不显示剩余测试次数/重新测试提示（即使此前或之后 renderAttempts 写入过文字也保持隐藏）
     els.examRetestHint.classList.add("hide");
@@ -1015,6 +1000,9 @@
     els.nextBtn.disabled = true;
     els.retestBtn.disabled = true;
     els.examRetestBtn.disabled = true;
+    els.examReconnectBtn.textContent = "尝试重连";
+    els.examReconnectBtn.style.display = "";
+    els.examAckBtn.style.display = "none";
     els.examTitle.textContent = BANNED_MESSAGE;
     els.examDetail.textContent = BANNED_DETAIL;
     els.examRetestBtn.classList.add("hide");
@@ -1034,6 +1022,8 @@
     els.nextBtn.disabled = true;
     els.retestBtn.disabled = true;
     els.examRetestBtn.disabled = true;
+    els.examReconnectBtn.style.display = "none";
+    els.examAckBtn.style.display = "";
     els.examTitle.textContent = DUPLICATE_TITLE;
     els.examDetail.textContent = DUPLICATE_DETAIL;
     els.examRetestBtn.classList.add("hide");
@@ -1128,36 +1118,15 @@
     return "";
   }
 
-  function showScreenShield() {
-    if (!state.preventScreenshot || !els.screenShield) return;
-    els.screenShield.classList.add("show");
-    state.screenShielded = true;
-  }
-
-  function hideScreenShield() {
-    if (els.screenShield) els.screenShield.classList.remove("show");
-    state.screenShielded = false;
-    if (els.screenShield) els.screenShield.setAttribute("aria-hidden", "true");
-  }
-
   function applyScreenshotGuard() {
     var on = !!state.preventScreenshot;
+    // 桌面版客户端（QuestionDistributionClient.exe）轮询此标志，调用 Windows 窗口级捕获排除
+    window.__qdPreventScreenshot = on;
     if (document.body) document.body.classList.toggle("anti-screenshot", on);
-    if (!on) {
-      if (state.screenShieldTimer) {
-        window.clearTimeout(state.screenShieldTimer);
-        state.screenShieldTimer = null;
-      }
-      hideScreenShield();
-      return;
-    }
-    if (els.screenShield) els.screenShield.setAttribute("aria-hidden", "false");
-    if (document.hidden) showScreenShield();
   }
 
   function triggerScreenshotGuard(reason) {
     if (!state.preventScreenshot) return;
-    showScreenShield();
     try {
       if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
         var p = navigator.clipboard.writeText("");
@@ -1169,25 +1138,8 @@
         state.ws.send(JSON.stringify({ type: "screenshot_attempt", method: reason || "截屏操作" }));
       } catch (e) { /* 忽略上报失败 */ }
     }
-    if (state.screenShieldTimer) window.clearTimeout(state.screenShieldTimer);
-    state.screenShieldTimer = window.setTimeout(function () {
-      state.screenShieldTimer = null;
-      if (!state.preventScreenshot) return;
-      if (!document.hidden && (!document.hasFocus || document.hasFocus())) hideScreenShield();
-    }, 1200);
   }
 
-  window.addEventListener("blur", function () {
-    if (state.preventScreenshot) showScreenShield();
-  });
-  window.addEventListener("focus", function () {
-    if (state.preventScreenshot) hideScreenShield();
-  });
-  document.addEventListener("visibilitychange", function () {
-    if (!state.preventScreenshot) return;
-    if (document.hidden) showScreenShield();
-    else if (!document.hasFocus || document.hasFocus()) hideScreenShield();
-  });
   document.addEventListener("copy", function (ev) {
     if (!state.preventScreenshot) return;
     ev.preventDefault();
@@ -1269,14 +1221,19 @@
           els.nameText.textContent = msg.name;
         }
         if (msg.restarted) {
-          // 老师断开连接后的重连：服务端已预先扣除 1 次测试次数且不继承旧进度；
-          // 这里回到主界面（不自动进入答题），考生点击“开始答题”后再开始新的作答与计时。
+          // 老师断开连接后本次测试立刻结束（次数已在开始时计入，重连不再额外扣）且不继承旧进度；
+          // 这里回到主界面（不自动进入答题），考生点击“开始答题”后再开始下一次作答与计时。
           state.submittingOnStop = false;
           state.examEnded = false;
           state.lastAnswers = [];
           els.resultOverlay.classList.remove("show");
           els.examOverlay.classList.remove("show");
-          resetToWelcome("已重新连接，请点击“开始答题”重新开始测试。");
+          var canRestart = !(typeof msg.remaining_attempts === "number" && msg.remaining_attempts <= 0);
+          resetToWelcome(
+            canRestart
+              ? "已重新连接，请点击“开始答题”重新开始测试。"
+              : "已重新连接，本轮测试次数已用完，请等待老师重新开始考试。"
+          );
           applyLimits(msg);
           break;
         }
@@ -1474,6 +1431,8 @@
     state.fetchingQuestion = false;
     els.startBtn.disabled = true;
     els.nextBtn.disabled = true;
+    els.examReconnectBtn.style.display = "none";
+    els.examAckBtn.style.display = "";
     els.examTitle.textContent = title;
     els.examDetail.textContent = detail;
     els.examOverlay.classList.add("show");
@@ -1941,6 +1900,24 @@
   });
   els.examAckBtn.addEventListener("click", function () {
     backToWelcome("");
+  });
+  els.examReconnectBtn.addEventListener("click", function () {
+    // 篡改 / 篡改封禁提示：清除拒绝标记并重新连接；仍被拒绝时会再次显示对应提示
+    els.examOverlay.classList.remove("show");
+    state.integrityRejected = false;
+    state.integrityBanned = false;
+    state.examEnded = false;
+    state.waiting = false;
+    state.retesting = false;
+    var oldWs = state.ws;
+    state.ws = null;
+    state.connected = false;
+    state.handshaken = false;
+    state.connecting = false;
+    if (oldWs) { try { oldWs.close(); } catch (e) {} }
+    resetToWelcome("");
+    setConn("", "正在重新连接…");
+    connect();
   });
   els.serverNoticeCloseBtn.addEventListener("click", function () {
     els.serverNoticeOverlay.classList.remove("show");

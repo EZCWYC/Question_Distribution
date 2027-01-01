@@ -1085,7 +1085,7 @@ class TeacherClientActionTests(unittest.TestCase):
         self.svc.handle("c1", "10.0.0.5", {"type": "set_name", "name": "张三", "new_attempt": True})
         self.svc.handle("c1", "10.0.0.5", {"type": "get_question", "index": 1})
 
-    def test_teacher_disconnect_notice_and_reconnect_restarts_with_deduction(self):
+    def test_teacher_disconnect_notice_and_reconnect_returns_home_without_extra_deduction(self):
         self.svc.set_limits(max_attempts_per_ip=5)
         self.assertEqual(self.svc.remaining_attempts("10.0.0.5"), 4)
         payload = self.svc.teacher_disconnect_payload("")
@@ -1100,9 +1100,10 @@ class TeacherClientActionTests(unittest.TestCase):
         self.assertEqual((custom["reason"], custom["detail"]), (
             "去隔壁教室", "去隔壁教室\n你可以点击“重新连接”重新开始测试，或联系老师。",
         ))
-        # 老师标记断开：原会话进度作废；重连不继承旧进度，握手时预扣 1 次并回到主界面（不自动开始计时）
+        # 老师断开：正在进行的测试立刻结束；本次次数已在开始时计入，重连不继承旧进度、也不再额外扣次数
         self.svc.teacher_disconnect("c1", "去隔壁教室")
         self.assertTrue(self.svc.sessions["c1"].kicked_by_teacher)
+        self.assertEqual(self.svc.ip_attempts["10.0.0.5"], 1)   # 已开始的这次测试算 1 次，断开不退回
         self.svc.client_disconnected("c1")
         self.svc.client_connected("c2", "10.0.0.5")
         s2 = self.svc.sessions["c2"]
@@ -1116,19 +1117,17 @@ class TeacherClientActionTests(unittest.TestCase):
         hs = replies[0][1]
         self.assertEqual(hs["type"], "handshake")
         self.assertTrue(hs.get("restarted"))
-        # 握手阶段已经扣除 1 次（剩余 4 → 3），但尚未开始计时/答题（不自动进入答题）
-        self.assertEqual((hs["used_attempts"], hs["remaining_attempts"]), (2, 3))
-        self.assertEqual(self.svc.ip_attempts["10.0.0.5"], 2)
-        self.assertTrue(s2.restart_pending_start)
+        # 重连不额外扣次数：仍是用过 1 次、剩余 4 次；尚未开始计时/答题（回到主界面）
+        self.assertEqual((hs["used_attempts"], hs["remaining_attempts"]), (1, 4))
+        self.assertEqual(self.svc.ip_attempts["10.0.0.5"], 1)
         self.assertFalse(s2.attempt_counted)
         self.assertIsNone(s2.started_at)
         self.assertIsNone(self.svc.remaining_seconds(s2, time.time()))
-        # 考生回到主界面后点击“开始答题”：启用这次已扣的次数，不重复扣次，此后才开始计时
+        # 考生回到主界面后点击“开始答题”：这是新的一次测试，按正常流程计入第 2 次（剩余 3 次）并开始计时
         ack = self.svc.handle("c2", "10.0.0.5", {"type": "set_name", "name": "张三", "new_attempt": True})[0][1]
         self.assertEqual(ack["type"], "name_ack")
         self.assertEqual(self.svc.ip_attempts["10.0.0.5"], 2)
         self.assertEqual(ack["remaining_attempts"], 3)
-        self.assertFalse(s2.restart_pending_start)
         self.assertTrue(s2.attempt_counted)
         self.assertIsNotNone(s2.started_at)
         self.assertFalse(s2.finished)
@@ -1143,7 +1142,7 @@ class TeacherClientActionTests(unittest.TestCase):
         self.assertNotIn("restarted", hs2)
         self.assertEqual((self.svc.sessions["c3"].current_index, self.svc.ip_attempts["10.0.0.5"]), (1, 2))
 
-    def test_disconnect_reconnect_with_no_attempts_left_is_denied(self):
+    def test_disconnect_reconnect_last_attempt_used_returns_home_then_start_denied(self):
         svc = ExamService()
         svc.set_limits(max_attempts_per_ip=1)
         svc.start_exam(SAMPLE, 5)
@@ -1155,13 +1154,13 @@ class TeacherClientActionTests(unittest.TestCase):
         svc.client_disconnected("c1")
         svc.client_connected("c2", "10.0.0.5")
         replies = svc.handle("c2", "10.0.0.5", {"type": "hello"})
-        self.assertEqual(len(replies), 2)
+        self.assertEqual(len(replies), 1)   # 不再额外扣次数，不会在握手后紧跟 retest_limit 错误
         hs = replies[0][1]
         self.assertTrue(hs.get("restarted"))
         self.assertEqual(hs["remaining_attempts"], 0)
-        self.assertEqual(replies[1][1]["code"], "retest_limit")
-        self.assertFalse(svc.sessions["c2"].restart_pending_start)
-        self.assertTrue(svc.sessions["c2"].rejected)
+        self.assertEqual(hs["used_attempts"], 1)
+        self.assertFalse(svc.sessions["c2"].rejected)
+        self.assertFalse(svc.sessions["c2"].attempt_counted)
         ack = svc.handle("c2", "10.0.0.5", {"type": "set_name", "name": "张三", "new_attempt": True})[0][1]
         self.assertEqual(ack["code"], "retest_limit")
         self.assertEqual(svc.ip_attempts, {"10.0.0.5": 1})
@@ -1190,8 +1189,8 @@ class TeacherClientActionTests(unittest.TestCase):
         # 第二次连接没有重连标记（普通连接），缓存已恢复 → 探针返回已有姓名
         self.assertEqual(svc.handle("c3", "10.0.0.5", {"type": "get_name"})[0][1], {"type": "name_known", "name": "张三"})
 
-    def test_pending_reserved_attempt_survives_normal_reconnect(self):
-        """重连预扣后尚未点击开始就普通断线重连：继续沿用这次预扣，不重复扣次数。"""
+    def test_disconnect_reconnect_does_not_charge_again_on_repeat_reconnect(self):
+        """断开重连不额外扣次数；未点击开始前普通闪断重连保持同样剩余次数，点击开始才计入下一次。"""
         svc = ExamService()
         svc.set_limits(max_attempts_per_ip=3)
         svc.start_exam(SAMPLE, 5)
@@ -1202,19 +1201,19 @@ class TeacherClientActionTests(unittest.TestCase):
         svc.teacher_disconnect("c1", "重新开始")
         svc.client_disconnected("c1")
         svc.client_connected("c2", "10.0.0.5")
-        svc.handle("c2", "10.0.0.5", {"type": "hello"})
-        self.assertEqual(svc.ip_attempts["10.0.0.5"], 2)
-        self.assertTrue(svc.sessions["c2"].restart_pending_start)
-        # 尚未点击“开始答题”时网络闪断（普通重连，非老师断开）：保持预扣状态
+        hs2 = svc.handle("c2", "10.0.0.5", {"type": "hello"})[0][1]
+        self.assertTrue(hs2.get("restarted"))
+        self.assertEqual((hs2["used_attempts"], hs2["remaining_attempts"]), (1, 2))
+        self.assertEqual(svc.ip_attempts["10.0.0.5"], 1)
+        # 尚未点击“开始答题”时网络闪断（普通重连，非老师断开）：次数不变
         svc.client_disconnected("c2")
         svc.client_connected("c3", "10.0.0.5")
         s3 = svc.sessions["c3"]
-        self.assertTrue(s3.restart_pending_start)
         self.assertEqual(s3.name, "张三")
         hs = svc.handle("c3", "10.0.0.5", {"type": "hello"})[0][1]
         self.assertNotIn("restarted", hs)
-        self.assertEqual((hs["used_attempts"], hs["remaining_attempts"]), (2, 1))
-        # 点击开始只启用这次已扣次数：仍是 2 次，不再变成 3 次
+        self.assertEqual((hs["used_attempts"], hs["remaining_attempts"]), (1, 2))
+        # 点击开始才按正常流程计入第 2 次（剩余 1 次）
         ack = svc.handle("c3", "10.0.0.5", {"type": "set_name", "name": "张三", "new_attempt": True})[0][1]
         self.assertEqual((ack["type"], ack["remaining_attempts"]), ("name_ack", 1))
         self.assertEqual(svc.ip_attempts["10.0.0.5"], 2)

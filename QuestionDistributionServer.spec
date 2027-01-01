@@ -2,7 +2,7 @@
 from PyInstaller.utils.hooks import collect_data_files
 from PyInstaller.utils.hooks import collect_submodules
 
-datas = [('app\\client_template.html', 'app'), ('questions', 'questions')]
+datas = [('app\\client_template.html', 'app'), ('native_client\\bin\\QuestionDistributionClient.exe', 'stub'), ('questions', 'questions')]
 hiddenimports = ['openpyxl', 'et_xmlfile', 'xml.etree.ElementTree']
 datas += collect_data_files('openpyxl')
 hiddenimports += collect_submodules('et_xmlfile')

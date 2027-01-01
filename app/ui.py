@@ -40,7 +40,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .client_builder import generate_client, make_expected_hash_provider
+from .client_builder import make_expected_hash_provider
+from .client_exe import ClientStubMissing, generate_client_exe
 from .config import (
     DEFAULT_REASON_PRESETS,
     DISPLAY_ORDER_SCORE,
@@ -526,7 +527,8 @@ class MainWindow(QMainWindow):
         self.btn_exam = QPushButton("开始考试", objectName="primaryBtn")
         self.btn_exam.clicked.connect(self._toggle_exam)
         row6.addWidget(self.btn_exam)
-        self.btn_gen = QPushButton("生成客户端 HTML", objectName="accentBtn")
+        self.btn_gen = QPushButton("生成客户端 EXE", objectName="accentBtn")
+        self.btn_gen.setToolTip("生成内嵌当前服务器地址与客户端 HTML 的单文件客户端 exe，学生双击运行即可")
         self.btn_gen.clicked.connect(self._generate_client)
         row6.addWidget(self.btn_gen)
         row6.addStretch(1)
@@ -873,14 +875,15 @@ class MainWindow(QMainWindow):
         sg = QVBoxLayout(screenshot_box)
         sg.setSpacing(10)
         self.screenshot_check = QCheckBox("是否开启客户端防截屏")
-        self.screenshot_check.setToolTip("开启后客户端会拦截截屏快捷键、清空剪贴板，并在窗口失焦时遮住考试内容")
+        self.screenshot_check.setToolTip("开启后客户端会调用窗口级捕获排除，并拦截截屏快捷键、清空剪贴板（不显示遮罩、不打断作答）")
         self.screenshot_check.toggled.connect(self._on_screenshot_toggled)
         sg.addWidget(self.screenshot_check)
         self.screenshot_hint = QLabel(
-            "开启后，客户端会拦截 PrintScreen、Win+Shift+S、Ctrl+Shift+S 等截屏快捷键，清除剪贴板内容，"
-            "并在窗口失去焦点或切换到其它程序时立即用全屏遮罩隐藏考试内容，切回客户端后恢复显示；"
-            "同时禁止复制/剪切文本。开关修改后立即保存并实时推送给在线客户端。"
-            "浏览器内无法阻止手机拍照、外部采集卡或系统级强制截屏，这些仍需现场监考。"
+            "开启后，配套桌面版答题客户端（QuestionDistributionClient.exe）会调用 Windows 窗口级捕获排除，"
+            "在系统截屏/录屏开始前把答题窗口排除在捕获之外（Win+Shift+S、PrintScreen、录屏软件抓不到窗口内容），"
+            "并同时拦截截屏快捷键、清除剪贴板；普通浏览器打开时则拦截截屏快捷键、禁止复制/剪切，"
+            "不显示任何遮罩、不打断作答界面。开关修改后立即保存并实时推送给在线客户端。"
+            "任何软件都无法阻止手机拍照或外部采集卡，这些仍需现场监考。"
         )
         self.screenshot_hint.setWordWrap(True)
         sg.addWidget(self.screenshot_hint)
@@ -1051,7 +1054,7 @@ class MainWindow(QMainWindow):
         self.service.set_limits(prevent_screenshot=bool(checked))
         self._push_limits_to_clients()
         self._set_status(
-            "已开启客户端防截屏：拦截截屏快捷键/失焦遮罩，并已实时推送给在线客户端"
+            "已开启客户端防截屏：窗口级捕获排除/快捷键拦截，已实时推送给在线客户端"
             if checked
             else "已关闭客户端防截屏：客户端恢复普通显示与复制"
         )
@@ -1754,7 +1757,6 @@ class MainWindow(QMainWindow):
             or s.started_at is not None
             or s.current_index > 0
             or s.answered > 0
-            or getattr(s, "restart_pending_start", False)
         )
 
     def _visible_sessions(self) -> list[Any]:
@@ -2034,19 +2036,25 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "没有可用地址", "未扫描到本机内网 IP，请点击“重新扫描”。")
             return
         if not self._listening:
-            QMessageBox.warning(self, "服务未启动", "请先成功启动服务监听，再生成客户端 HTML。")
+            QMessageBox.warning(self, "服务未启动", "请先成功启动服务监听，再生成客户端程序。")
             return
         port = self.bridge.port()
         try:
-            target = generate_client(ip, port, generated_dir())
-        except OSError as exc:
-            QMessageBox.warning(self, "生成失败", f"写入客户端文件失败：{exc}")
+            target = generate_client_exe(ip, port, generated_dir())
+        except ClientStubMissing as exc:
+            QMessageBox.warning(self, "缺少客户端模板", str(exc))
             return
-        self._set_status(f"客户端已生成：{target}（ws://{ip}:{port}）")
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "生成失败", f"写入客户端程序失败：{exc}")
+            return
+        self._set_status(f"客户端程序已生成：{target}（ws://{ip}:{port}）")
         box = QMessageBox(self)
-        box.setWindowTitle("客户端 HTML 已生成")
+        box.setWindowTitle("客户端程序已生成")
         box.setIcon(QMessageBox.Information)
-        box.setText(f"已生成单文件客户端：\n{target}\n\n连接地址：ws://{ip}:{port}\n\n把该 HTML 发送到局域网内的学生电脑，用浏览器打开即可。")
+        box.setText(
+            f"已生成单文件客户端程序：\n{target}\n\n连接地址：ws://{ip}:{port}\n\n"
+            "已内嵌客户端 HTML 与当前服务器地址，把该 exe 发送到学生电脑，双击运行即可（无需浏览器、无需额外 HTML）。"
+        )
         open_dir = box.addButton("打开所在文件夹", QMessageBox.ActionRole)
         box.addButton("确定", QMessageBox.AcceptRole)
         box.exec()

@@ -157,6 +157,10 @@ class ClientTemplateScriptTests(unittest.TestCase):
             'if (msg.code === "client_tampered")',
             'if (msg.code === "ip_tamper_banned")',
             'function showBanOverlay()',
+            'id="examReconnectBtn"',
+            'els.examReconnectBtn.textContent = "重新连接";',
+            'els.examReconnectBtn.addEventListener("click", function () {',
+            'state.integrityRejected = false;',
             'els.examTitle.textContent = BANNED_MESSAGE;',
             'els.examDetail.textContent = BANNED_DETAIL;',
             'setConn("offline", BANNED_MESSAGE);',
@@ -240,25 +244,29 @@ class ClientTemplateScriptTests(unittest.TestCase):
 
     def test_screenshot_guard_client_code_and_server_controlled_state(self):
         script = self.html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
-        html_only = ('id="screenShield"', 'class="screen-shield"', "body.anti-screenshot")
+        html_only = ("body.anti-screenshot",)
         for needle in (
-            'id="screenShield"', 'class="screen-shield"', "body.anti-screenshot",
+            "body.anti-screenshot",
             "preventScreenshot: false", "function isScreenshotShortcut(ev)",
             "function applyScreenshotGuard()", "function triggerScreenshotGuard(reason)",
+            "window.__qdPreventScreenshot = on;",
             'key === "printscreen"', "ev.keyCode === 44", "Win+Shift+", "Ctrl+Shift+",
             'type: "screenshot_attempt"', 'navigator.clipboard.writeText("")',
-            'window.addEventListener("blur"', 'window.addEventListener("focus"',
-            'document.addEventListener("visibilitychange"', 'document.addEventListener("copy"',
+            'document.addEventListener("copy"',
             'document.addEventListener("cut"', 'document.body.classList.toggle("anti-screenshot", on)',
             "if (typeof msg.prevent_screenshot === \"boolean\")",
             "state.preventScreenshot = msg.prevent_screenshot;",
         ):
             self.assertIn(needle, self.html if needle in html_only else script, needle)
+        # 遮罩已移除：不显示全屏遮罩、不监听失焦/可见性来盖住界面（桌面客户端由 WDA 在捕获层排除窗口）
+        for gone in ("screenShield", "screen-shield", "showScreenShield", "hideScreenShield",
+                     'window.addEventListener("blur"', 'document.addEventListener("visibilitychange"'):
+            self.assertNotIn(gone, self.html, gone)
         # 防截屏快捷键拦截在 keydown 捕获阶段，且只在服务端开关开启时生效
         self.assertIn("if (state.preventScreenshot) {\n      var shot = isScreenshotShortcut(ev);", script)
         self.assertIn("if (shot) {\n        ev.preventDefault();", script)
         self.assertIn("triggerScreenshotGuard(shot);", script)
-        # 关闭时移除防截屏类与遮罩
+        # 关闭时移除防截屏类
         self.assertIn("state.preventScreenshot = msg.prevent_screenshot;\n      applyScreenshotGuard();", script)
 
     @unittest.skipUnless(Path(NODE).is_file(), "未找到 node")

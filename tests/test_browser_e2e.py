@@ -554,7 +554,7 @@ class BrowserE2ETests(unittest.TestCase):
         cdp_port = self._launch_edge()
         win = self.win
         svc = win.service
-        win.max_attempts_spin.setValue(5)   # 同一 IP 最多 5 次：可观察断开重连扣 1 次
+        win.max_attempts_spin.setValue(5)   # 同一 IP 最多 5 次：可观察断开后本次已计入、重连不额外扣次数
         snapshot: dict = {}
         infos: list = []
         warnings: list = []
@@ -685,7 +685,7 @@ class BrowserE2ETests(unittest.TestCase):
                 timeout=150,
             )
         self.assertEqual(snapshot.get("last_score_after_force"), 5)
-        # 断开连接后重连：扣除 1 次测试次数（剩余 4 → 3），并从头重新开始
+        # 断开连接立即结束正在进行的测试（本次已在开始时计入剩余 4）；重连不再额外扣次数
         self.assertEqual(snapshot.get("attempts_before_disconnect"), 1)
         self.assertEqual(snapshot.get("remaining_before_disconnect"), 4)
         # 重连回到主界面：列表立刻显示姓名/等待开始，行指向在线会话，发送消息/封禁均不提示离线
@@ -696,9 +696,9 @@ class BrowserE2ETests(unittest.TestCase):
         self.assertEqual(snapshot.get("resolved_cid_before_ban"), snapshot.get("temp_row_cid"))
         self.assertTrue(snapshot.get("resolved_cid_connected"))
         self.assertEqual(warnings, [])
-        self.assertEqual(snapshot.get("attempts_after_restart"), 2)
-        self.assertEqual(snapshot.get("remaining_after_restart"), 3)
-        self.assertEqual(snapshot.get("remaining_before_temp_ban"), 3)
+        self.assertEqual(snapshot.get("attempts_after_restart"), 1)
+        self.assertEqual(snapshot.get("remaining_after_restart"), 4)
+        self.assertEqual(snapshot.get("remaining_before_temp_ban"), 4)
         # 临时封禁在新一轮开始后已解除；永久封禁在测试末尾已被老师解除
         self.assertEqual(svc.ip_temp_bans, {})
         self.assertEqual(svc.ip_permanent_bans, {})
@@ -899,7 +899,7 @@ class BrowserE2ETests(unittest.TestCase):
         # 阶段 1b 的封禁重连会话也：姓名已保存、被标记篡改、已断开、没有计次
         self.assertEqual(
             events["sessions_before_disable"],
-            [(STUDENT, True, False, False), (STUDENT, True, False, False)],
+            [(STUDENT, True, False, False), (STUDENT, True, False, False), (STUDENT, True, False, False)],
         )
         self.assertEqual(events["integrity_before_disable"], "检测到篡改")
         self.assertEqual(events["table_before_disable"][0], STUDENT)
@@ -921,9 +921,9 @@ class BrowserE2ETests(unittest.TestCase):
         self.assertEqual(s2.current_index, 1)
         self.assertEqual(svc.ip_tamper_blocked, set())
         all_sessions = list(svc.sessions.values())
-        self.assertEqual(len(all_sessions), 3)   # 阶段 1 篡改 + 阶段 1b 封禁重连 + 阶段 2 放行后连接
-        self.assertEqual(sum(1 for x in all_sessions if x.tampered), 2)
-        self.assertFalse(any(x.attempt_counted for x in all_sessions[:2]))
+        self.assertEqual(len(all_sessions), 4)   # 阶段 1 篡改 + 手动重新连接被拒 + 阶段 1b 刷新重连被拒 + 阶段 2 放行后连接
+        self.assertEqual(sum(1 for x in all_sessions if x.tampered), 3)
+        self.assertFalse(any(x.attempt_counted for x in all_sessions[:3]))
         rec = self.win._grade_records()[0]
         self.assertEqual((rec.ip, rec.name, rec.integrity), ("127.0.0.1", STUDENT, "未开启校验"))
         self.assertGreaterEqual(len(self.win._questions), 1)

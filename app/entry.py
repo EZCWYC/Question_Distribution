@@ -33,6 +33,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=None, help="本次启动使用的监听端口（不写入长期配置的默认值时可省略）")
     parser.add_argument("--no-autostart", action="store_true", help="启动时不自动监听，稍后在界面里应用端口")
     parser.add_argument("--smoke-generate", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--smoke-client-exe", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--smoke-export", default=None, help=argparse.SUPPRESS)
     args, qt_args = parser.parse_known_args(argv if argv is not None else sys.argv[1:])
 
@@ -41,6 +42,17 @@ def main(argv: list[str] | None = None) -> int:
         from .client_builder import generate_client
 
         target = generate_client("127.0.0.1", 7891, Path(args.smoke_generate))
+        print(str(target))
+        return 0
+
+    if args.smoke_client_exe:
+        # 打包自检：内嵌客户端 stub 可读取/复制并追加 HTML，生成内嵌客户端 exe。
+        from .client_exe import generate_client_exe, read_embedded_html
+
+        target = generate_client_exe("127.0.0.1", 7891, Path(args.smoke_client_exe))
+        if not read_embedded_html(target):
+            print("smoke client exe failed: embedded html missing", file=sys.stderr)
+            return 1
         print(str(target))
         return 0
 

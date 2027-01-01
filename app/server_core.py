@@ -50,9 +50,8 @@ class ClientSession:
     tampered: bool = False          # 是否因客户端哈希校验不通过（篡改）被拒绝并断开
     verified: bool = False          # 是否已通过 hello 的客户端哈希校验（仅在服务端启用校验时有意义）
     duplicate_rejected: bool = False  # 同一 IP 已有客户端正在测试：第二个连接被自动拒绝（不显示/不统计/不推送）
-    kicked_by_teacher: bool = False     # 被老师右键“断开连接”：重连时应扣 1 次并重新开始
-    restarted_after_disconnect: bool = False  # 新连接承接“断开连接后重连”：握手时通知客户端重新开始
-    restart_pending_start: bool = False  # 重连时已预先扣除 1 次测试次数，等待考生点击“开始答题”后开始计时
+    kicked_by_teacher: bool = False     # 被老师右键“断开连接”：当前测试立刻结束（本次次数已在开始时计入，不再额外扣）
+    restarted_after_disconnect: bool = False  # 新连接承接“断开连接后重连”：握手时通知客户端回到主界面
     ban_kind: str = ""              # 该连接来自被封禁 IP："temp_ban"/"permanent_ban"（只收封禁提示后断开）
     ban_reason: str = ""            # 该 IP 被封禁的原因
     force_submit_authorized: bool = False  # 老师要求立即交卷：允许该会话强制提交部分/空答案
@@ -169,7 +168,7 @@ class ExamService:
         self.ip_permanent_bans: dict[str, str] = {}
         # 老师右键“立即交卷”：该 IP 本轮剩余测试次数被清空（即使原本不限次数也不能再测）
         self.ip_retest_cleared: set[str] = set()
-        # 老师右键“断开连接”后的 IP：下次重连时扣 1 次测试次数并从头重新开始
+        # 老师右键“断开连接”后的 IP：原测试立刻结束（次数不回退也不在重连时额外扣），下次重连回主界面
         self.ip_reconnect_restart: set[str] = set()
 
     # ---------- 状态变更（UI 调用） ----------
@@ -330,7 +329,6 @@ class ExamService:
             s.rejected = False
             s.order = []
             s.answers = {}
-            s.restart_pending_start = False
             s.force_submit_authorized = False
             s.teacher_action_title = ""
             s.teacher_action_reason = ""
@@ -401,9 +399,8 @@ class ExamService:
             self._changed()
             return
         if restart_after_kick:
-            # 老师“断开连接”后的重连：不从旧会话继承任何进度；握手时由 hello 的 restarted 分支
-            # 预先扣除 1 次测试次数，客户端回到主界面（不自动进入答题），点击“开始答题”后开始新的作答。
-            # 若次数已用完则握手后紧跟 retest_limit 错误，客户端停留在欢迎页无法开始。
+            # 老师“断开连接”后原测试已立刻结束（本次已计入次数，重连不再额外扣次数、也不继承旧进度）；
+            # 客户端回到主界面，由考生决定是否点击“开始答题”开启下一次测试（届时按正常流程计入下一次）。
             kick_name = self.ip_names.get(ip, "") or self.ip_known_names.get(ip, "")
             if kick_name:
                 # 恢复本轮姓名缓存：客户端重连（包括重新打开页面）时无需再次输入姓名
@@ -443,8 +440,6 @@ class ExamService:
             session.timed_out = prev.timed_out
             session.submitted_at = prev.submitted_at
             session.elapsed_ms = prev.elapsed_ms
-            # 重连时已预扣次数、尚未点击“开始答题”的会话：普通重连（如封禁解除/网络闪断）继续沿用这次预扣
-            session.restart_pending_start = getattr(prev, "restart_pending_start", False)
         self.sessions[client_id] = session
         self._changed()
 
@@ -519,7 +514,6 @@ class ExamService:
         s.elapsed_ms = 0
         s.order = []
         s.answers = {}
-        s.restart_pending_start = False
 
     def _reject_tampered(self, s: ClientSession) -> dict[str, Any]:
         """判定篡改：清空会话状态并返回拒绝错误；开启“禁止再次连接”时把该 IP 记入本轮封锁名单。"""
@@ -533,16 +527,6 @@ class ExamService:
         # 防御：启用校验时，未通过 hello 哈希校验（或已被判篡改）的会话绝不能计次/开始计时
         if self.verify_active() and (s.tampered or not s.verified):
             return self._reject_tampered(s)
-        if getattr(s, "restart_pending_start", False) and self.state.running and not s.finished:
-            # 老师断开重连时已预先扣过 1 次：考生点击“开始答题”只是启用这次已扣的次数，不再重复扣次
-            s.restart_pending_start = False
-            s.attempt_counted = True
-            s.rejected = False
-            s.started_at = now
-            s.timed_out = False
-            self._new_order(s)
-            self._mark_duplicate_sessions(s)
-            return None
         if s.attempt_counted:
             return None
         if s.ip in self.ip_retest_cleared:
@@ -593,41 +577,6 @@ class ExamService:
                 and not getattr(other, "tampered", False)
             ):
                 other.duplicate_rejected = True
-
-    def _reserve_restart_attempt(self, s: ClientSession) -> dict[str, Any] | None:
-        """老师断开后的重连：立刻预先扣除 1 次测试次数（回到主界面，等考生点击“开始答题”才计时）。
-
-        扣除成功返回 None（设置 s.restart_pending_start）；次数已用完/被立即交卷清空则返回错误载荷。
-        重连时不启动计时器、不生成题序，学生仍在欢迎页；点击“开始答题”时由 _count_attempt 启用这次已扣的次数。
-        """
-        if not self.state.running:
-            return None
-        if self.verify_active() and (s.tampered or not s.verified):
-            return self._reject_tampered(s)
-        if s.rejected:
-            return self._retest_limit_error()
-        if s.ip in self.ip_retest_cleared:
-            s.rejected = True
-            s.attempt_counted = False
-            s.started_at = None
-            s.timed_out = False
-            s.elapsed_ms = 0
-            return self._error("本轮已不能再次测试，请等待老师重新开始考试。", "retest_limit")
-        limit = self.state.max_attempts_per_ip
-        used = self.ip_attempts.get(s.ip, 0)
-        if limit > 0 and used >= limit:
-            s.rejected = True
-            s.attempt_counted = False
-            s.started_at = None
-            s.timed_out = False
-            s.elapsed_ms = 0
-            return self._retest_limit_error()
-        self.ip_attempts[s.ip] = used + 1
-        s.restart_pending_start = True
-        s.rejected = False
-        s.finished = False
-        s.timed_out = False
-        return None
 
     # ---------- 次数与剩余时间 ----------
 
@@ -834,12 +783,9 @@ class ExamService:
             # 姓名随 hello 保存后立即通知后端刷新列表：考生输入完姓名（无需点击“开始答题”）就能看到
             self._changed()
             restarted_after_disconnect = bool(getattr(s, "restarted_after_disconnect", False))
-            restart_error: dict[str, Any] | None = None
             if restarted_after_disconnect:
                 s.restarted_after_disconnect = False
-                # 老师断开后的重连：此处在握手阶段预先扣除 1 次测试次数（回到主界面，点击“开始答题”再计时）
-                restart_error = self._reserve_restart_attempt(s)
-                self._changed()
+                # 老师断开后的重连：不再额外扣次数；仅标记 restarted，让客户端清空旧进度回到主界面
             payload: dict[str, Any] = {
                 "type": "handshake",
                 "message": "握手成功",
@@ -850,10 +796,7 @@ class ExamService:
             if restarted_after_disconnect:
                 payload["restarted"] = True
             payload.update(self._limits_payload(s, now))
-            replies: list[tuple[str, dict[str, Any]]] = [(client_id, payload)]
-            if restart_error is not None:
-                replies.append((client_id, restart_error))
-            return replies
+            return [(client_id, payload)]
 
         if mtype == "ping":
             return [(client_id, {"type": "pong"})]
@@ -1003,7 +946,7 @@ class ExamService:
         }
 
     def teacher_disconnect(self, client_id: str, reason: str = "") -> dict[str, Any] | None:
-        """老师右键“断开连接”：标记该会话/IP，之后该 IP 重连时扣 1 次并重新开始测试。"""
+        """老师右键“断开连接”：当前正在进行的测试立即结束（本次已计入次数，不再退回、重连也不额外扣）。"""
         s = self.sessions.get(client_id)
         if s is None:
             return None
@@ -1145,7 +1088,6 @@ class ExamService:
         s.started_at = None
         s.order = []
         s.answers = {}
-        s.restart_pending_start = False
 
     def _retest(self, s: ClientSession, now: float) -> dict[str, Any]:
         """同一连接重新测试：清空本轮作答状态，并重新计入一次测试次数。"""

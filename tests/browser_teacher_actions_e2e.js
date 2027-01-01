@@ -193,7 +193,7 @@ const NOTICE_TITLE = "document.getElementById('serverNoticeTitle').textContent";
   await waitFor(cdp, "document.getElementById('indexText').textContent.startsWith('第 2 / ')", 10000, "新一轮第 2 题");
   log("新一轮开始：开始按钮可用，已答第 1 题进入第 2 题 ok");
 
-  // 4) 断开连接：提示层 + 重新连接按钮；点击后扣 1 次并返回主界面（显示姓名、不自动进入答题）
+  // 4) 断开连接：提示层 + 重新连接按钮；当前测试结束（本次已计入），重连不额外扣次数并返回主界面
   await notify(cb.disconnect);
   await waitFor(cdp, NOTICE_SHOW + " && " + NOTICE_TITLE + " === '老师已断开连接'", 10000, "断开连接提示层");
   const disc = await cdp.eval(`(() => ({
@@ -229,9 +229,9 @@ const NOTICE_TITLE = "document.getElementById('serverNoticeTitle').textContent";
   if (!restarted.welcomeShown || restarted.quizShown) throw new Error("断开重连后应返回主界面而不是继续答题: " + JSON.stringify(restarted));
   if (restarted.nameText !== "张三") throw new Error("断开重连后主界面应立刻显示姓名: " + JSON.stringify(restarted));
   if (restarted.startDisabled) throw new Error("断开重连后开始按钮应可用: " + JSON.stringify(restarted));
-  if (!restarted.attempts.includes("剩余可测试次数：3 次")) throw new Error("断开重连后次数应已扣 1（剩余 3 次）: " + JSON.stringify(restarted));
+  if (!restarted.attempts.includes("剩余可测试次数：4 次")) throw new Error("断开重连不应额外扣次数（本次已在开始时计入，仍剩 4 次）: " + JSON.stringify(restarted));
   if (!restarted.welcomeNotice.includes("已重新连接")) throw new Error("断开重连后主界面应提示已重新连接: " + JSON.stringify(restarted));
-  log("断开连接：显示“老师已断开连接 / 原因 + 点击重新连接重新开始”，点击后扣 1 次并回到主界面（显示姓名、剩余 3 次、不继续答题） ok");
+  log("断开连接：显示“老师已断开连接 / 原因 + 点击重新连接重新开始”，正在进行的测试结束（本次已计入），点击重连不再额外扣次并回到主界面（显示姓名、剩余 4 次、不继续答题） ok");
 
   // 4b) 重连后老师再发送消息：应发给当前在线的新会话，不能提示“客户端离线”
   const alertsBeforeReconnectMsg = dialogs.filter((d) => d.type === "alert").length;
